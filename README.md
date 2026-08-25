@@ -108,7 +108,32 @@ the same four alerts (initial, update, end, LLM summary) as your mobile devices.
 Leave **Mobile Devices** empty if you want Telegram to be the *only* destination.
 
 **What Telegram gets:** a real photo message via `telegram_bot.send_photo` - the Frigate snapshot, with
-the title and message as the caption, plus inline **View Clip** and **Open Frigate** buttons.
+the title and message as the caption, plus an inline keyboard:
+
+```
+[ View Clip ]      [ Open Frigate ]
+[ Home Assistant ]
+[ Silence 30m ] [ 3h ] [ 12h ]
+```
+
+The **Home Assistant** button opens your **Event Summary Dashboard** if you've set one, otherwise the HA
+root - the companion app's "View Live" uses an `entityId:` deeplink that only works inside the app, so a
+plain web URL is used here instead.
+
+### 🔕 The Silence buttons
+
+Tapping **Silence 30m / 3h / 12h** mutes *that camera* for the chosen duration, writing to the same
+per-camera silence table the Companion app's Silence action uses - so muting from Telegram also silences
+your phone, and vice versa.
+
+These are **callback** buttons rather than links, so unlike the URL buttons above they have **no HTTPS
+requirement** and work on any setup. They only appear if you've configured a **Per-camera silence table**,
+since without one there's nowhere to record the mute.
+
+> **Multiple automations from this blueprint:** `telegram_callback` is a global event bus event, so every
+> automation created from this blueprint sees every button press. Each one only acts when the camera in
+> the callback is one of *its own* selected cameras - otherwise it ignores the press and leaves the reply
+> to the automation that owns that camera.
 
 **What it doesn't get:** the **Silence** button and per-camera card collapsing. Those rely on
 Companion-app notification actions and tags, which have no Telegram equivalent.
@@ -117,10 +142,17 @@ Companion-app notification actions and tags, which have no Telegram equivalent.
 
 Under **Telegram Options**:
 
-- **Parse Mode** - defaults to `plain_text`. Only switch to `markdown`/`html` if you're sure your camera
-  names and AI summaries never contain `_ * [ ]`; Telegram would otherwise reject the message or silently
-  swallow the formatting characters.
-- **Send Silently** - delivers without a notification sound, for when Telegram is a secondary/log channel.
+- **Caption Format** - `plain_text` (default) sends the caption as-is. `html` renders the title in bold
+  and escapes `& < >` for you, so camera names and AI summaries are safe either way.
+- **Send Silently** - sets `disable_notification`, delivering without a sound. Useful when Telegram is a
+  secondary/log channel and your phone already alerts via the Companion app.
+
+> **Telegram's markdown modes are deliberately not offered.** MarkdownV2 reserves 16 characters -
+> including `.` - and rejects the *entire message* if any appear unescaped, so an ordinary sentence like
+> `Person detected by Yard.` fails outright with
+> `Can't parse entities: character '.' is reserved`. Use `html` if you want formatting; it needs only
+> three characters escaped, which the blueprint does for you. If your automation was created earlier and
+> still has a markdown mode saved, it is now coerced to `plain_text` automatically.
 
 ### ⚠️ URLs: what you get depends on how HA is reachable
 

@@ -117,16 +117,18 @@ blueprint:
       collapsed: true
       input:
         telegram_parse_mode:
-          name: Telegram Parse Mode
+          name: Telegram Caption Format
           description: >
-            How Telegram should interpret the caption text. Leave on "plain_text" unless you
-            know your camera names and AI summaries never contain characters Telegram treats
-            as formatting (`_ * [ ]`) - those would otherwise break the message or be silently
-            swallowed.
+            "plain_text" sends the caption exactly as-is. "html" renders the title in bold and
+            escapes the text for you, so characters like & < > in camera names or AI summaries
+            are safe.
+            Telegram's markdown modes are deliberately not offered: MarkdownV2 reserves 16
+            characters including "." and rejects the entire message if any appear unescaped,
+            so an ordinary sentence like "Person detected by Yard." fails to send.
           default: plain_text
           selector:
             select:
-              options: [plain_text, html, markdown, markdownv2]
+              options: [plain_text, html]
         telegram_silent:
           name: Send Silently
           description: >
@@ -391,6 +393,9 @@ trigger:
   - trigger: event
     event_type: mobile_app_notification_action
     id: mobile-action
+  - trigger: event
+    event_type: telegram_callback
+    id: telegram-action
 
 condition: []
 
@@ -701,18 +706,60 @@ action:
         {% elif telegram_link_base %}{{ telegram_link_base ~ u }}
         {% else %}{{ '' }}{% endif %}
 
+      # Home Assistant link: the Event Summary Dashboard when one is configured,
+      # otherwise the HA root. The companion app's "View Live" uses the
+      # entityId:camera.x deeplink, which is app-only and useless in Telegram, so a
+      # plain web URL is used here instead.
+      tg_ha_url: >-
+        {% set d = (input_dashboard | default('', true) | string | trim) %}
+        {% if d.startswith('http://') or d.startswith('https://') %}{{ d }}
+        {% elif d and telegram_link_base %}{{ telegram_link_base ~ '/' ~ (d | regex_replace('^/+', '')) }}
+        {% elif telegram_link_base %}{{ telegram_link_base }}
+        {% else %}{{ '' }}{% endif %}
+
       # Telegram renders a tappable button only when the value starts with "https://"
       # (see _make_row_inline_keyboard in telegram_bot/bot.py) - an http:// value would
       # become a dead callback button. So: https -> inline button, plain http -> plain
       # caption line (Telegram auto-links bare URLs), unresolved -> dropped entirely.
-      tg_cands: "{{ [['View Clip', tg_clip_url], ['Open Frigate', tg_frigate_url]] }}"
+      tg_cands: >-
+        {{ [['View Clip', tg_clip_url],
+            ['Open Frigate', tg_frigate_url],
+            ['Home Assistant', tg_ha_url]] }}
+
+      # Silence buttons are CALLBACK buttons, not links: Telegram sends the payload
+      # back to Home Assistant as a telegram_callback event. Unlike URL buttons they
+      # carry no https requirement, so this row works even with no absolute URL
+      # configured. Telegram caps callback_data at 64 bytes, hence the terse "fsil|"
+      # prefix; "|" is the delimiter because camera slugs themselves contain "_".
+      tg_silence_row: >-
+        {{ [['Silence 30m', 'fsil|' ~ camera ~ '|30'],
+            ['3h', 'fsil|' ~ camera ~ '|180'],
+            ['12h', 'fsil|' ~ camera ~ '|720']] }}
+
+      # batch(2) lays the link buttons out two per row instead of one cramped row.
+      # The Silence row is only offered when a per-camera silence table exists, since
+      # without one there is nowhere to record the mute.
       tg_keyboard: >-
-        {% set ns = namespace(row=[]) %}
-        {% for b in tg_cands %}{% if b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
-        {{ [ns.row] if ns.row else [] }}
+        {% set ns = namespace(btn=[]) %}
+        {% for b in tg_cands %}{% if b[1].startswith('https://') %}{% set ns.btn = ns.btn + [b] %}{% endif %}{% endfor %}
+        {{ (ns.btn | batch(2) | list) + ([tg_silence_row] if silence_table_enabled else []) }}
+
+      tg_html: "{{ input_telegram_parse_mode == 'html' }}"
+
+      # Coerce anything that isn't "html" to plain_text. Automations created before
+      # the markdown options were removed still have "markdown"/"markdownv2" saved -
+      # Home Assistant does not re-validate stored input values against a narrowed
+      # selector, so without this those setups keep failing with
+      #   "Can't parse entities: character '.' is reserved..."
+      # until the user manually re-picks the option.
+      tg_parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
+
+      # Links that can't be buttons, as caption text. Escaped for HTML mode because
+      # Frigate review URLs carry a query string, and its "&" would otherwise be an
+      # invalid entity that makes Telegram reject the whole message.
       tg_links: >-
         {% set ns = namespace(t=[]) %}
-        {% for b in tg_cands %}{% if b[1].startswith('http://') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
+        {% for b in tg_cands %}{% if b[1].startswith('http://') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ (b[1] | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;') if tg_html else b[1])] %}{% endif %}{% endfor %}
         {{ ns.t | join('\n') }}
 
       update_thumbnail: true
@@ -736,6 +783,60 @@ action:
       tag_key: "{{ camera }}"
 
   - choose:
+      # Telegram "Silence" callback button. telegram_callback is a bus event, so EVERY
+      # automation created from this blueprint receives every press - the camera
+      # membership check below is what keeps one automation from muting a camera it
+      # doesn't own and from answering a callback query meant for another.
+      - conditions:
+          - condition: trigger
+            id: telegram-action
+          - condition: template
+            value_template: "{{ (trigger.event.data.data | default('', true) | string).startswith('fsil|') }}"
+        sequence:
+          - variables:
+              tg_cb_parts: "{{ (trigger.event.data.data | default('', true) | string).split('|') }}"
+              tg_cb_cam: "{{ tg_cb_parts[1] if (tg_cb_parts | count) > 1 else '' }}"
+              tg_cb_min: "{{ (tg_cb_parts[2] | int(0)) if (tg_cb_parts | count) > 2 else 0 }}"
+              tg_cb_mine: >-
+                {{ tg_cb_cam in ((selected_cameras_input | default([], true) | list)
+                   | map('replace', 'camera.', '') | map('lower')
+                   | map('replace', '-', '_') | list) }}
+          - if:
+              - condition: template
+                value_template: "{{ tg_cb_mine and (tg_cb_min | int(0)) > 0 and silence_table_enabled }}"
+            then:
+              - service: input_text.set_value
+                data:
+                  entity_id: "{{ input_silence_table }}"
+                  value: >-
+                    {% set current = (states(input_silence_table) | default('{}', true) | trim | replace("'", '"') | from_json) %}
+                    {% set until = (as_timestamp(now()) | int(0)) + ((tg_cb_min | int(0)) * 60) %}
+                    {{ (current | combine({ tg_cb_cam: until })) | to_json }}
+              # Answer only when this automation owns the camera. Telegram shows a
+              # spinner on the button until the query is answered, so exactly one
+              # automation must reply - a second reply to the same query errors out.
+              - action: telegram_bot.answer_callback_query
+                data:
+                  callback_query_id: "{{ trigger.event.data.id }}"
+                  message: >-
+                    Silenced {{ tg_cb_cam }} for
+                    {{ '%d minutes' | format(tg_cb_min | int(0)) if (tg_cb_min | int(0)) < 60
+                       else '%d hours' | format((tg_cb_min | int(0)) // 60) }}.
+              - if:
+                  - condition: template
+                    value_template: "{{ input_debug }}"
+                then:
+                  - service: logbook.log
+                    data:
+                      name: Frigate Notification
+                      message: >
+                        DEBUG (telegram silence): camera={{ tg_cb_cam }}
+                        minutes={{ tg_cb_min }} table={{ input_silence_table }}
+          # Stop unconditionally, including when the camera isn't ours: a telegram
+          # callback carries no Frigate event, so continuing would fall into the MQTT
+          # notification path with an empty payload.
+          - stop: "Handled telegram callback"
+
       - conditions:
           - condition: trigger
             id: mobile-action
@@ -923,12 +1024,12 @@ action:
                   entity_id: "{{ telegram_list }}"
                   url: "{{ tg_photo_url }}?t={{ now_ts }}"
                   caption: |-
-                    {{ title | trim }}
-                    {{ message | trim }}
+                    {{ ('<b>' ~ (title | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) ~ '</b>') if tg_html else (title | trim) }}
+                    {{ (message | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) if tg_html else (message | trim) }}
                     {%- if tg_links %}
                     {{ tg_links }}
                     {%- endif %}
-                  parse_mode: "{{ input_telegram_parse_mode }}"
+                  parse_mode: "{{ tg_parse_mode }}"
                   disable_notification: "{{ input_telegram_silent }}"
                   inline_keyboard: "{{ tg_keyboard }}"
 
@@ -1246,12 +1347,12 @@ action:
                         entity_id: "{{ telegram_list }}"
                         url: "{{ tg_photo_url }}?t={{ thumb_ts_update }}"
                         caption: |-
-                          {{ title | trim }}
-                          {{ message | trim }}
+                          {{ ('<b>' ~ (title | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) ~ '</b>') if tg_html else (title | trim) }}
+                          {{ (message | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) if tg_html else (message | trim) }}
                           {%- if tg_links %}
                           {{ tg_links }}
                           {%- endif %}
-                        parse_mode: "{{ input_telegram_parse_mode }}"
+                        parse_mode: "{{ tg_parse_mode }}"
                         disable_notification: "{{ input_telegram_silent }}"
                         inline_keyboard: "{{ tg_keyboard }}"
 
@@ -1395,12 +1496,12 @@ action:
                   entity_id: "{{ telegram_list }}"
                   url: "{{ tg_photo_url }}?t={{ now_ts }}"
                   caption: |-
-                    {{ title | trim }}
-                    {{ message | trim }}
+                    {{ ('<b>' ~ (title | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) ~ '</b>') if tg_html else (title | trim) }}
+                    {{ (message | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) if tg_html else (message | trim) }}
                     {%- if tg_links %}
                     {{ tg_links }}
                     {%- endif %}
-                  parse_mode: "{{ input_telegram_parse_mode }}"
+                  parse_mode: "{{ tg_parse_mode }}"
                   disable_notification: "{{ input_telegram_silent }}"
                   inline_keyboard: "{{ tg_keyboard }}"
 
@@ -1572,12 +1673,12 @@ action:
                   entity_id: "{{ telegram_list }}"
                   url: "{{ tg_photo_url }}?t={{ now_ts }}"
                   caption: |-
-                    {{ title | trim }}
-                    {{ message | trim }}
+                    {{ ('<b>' ~ (title | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) ~ '</b>') if tg_html else (title | trim) }}
+                    {{ (message | trim | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) if tg_html else (message | trim) }}
                     {%- if tg_links %}
                     {{ tg_links }}
                     {%- endif %}
-                  parse_mode: "{{ input_telegram_parse_mode }}"
+                  parse_mode: "{{ tg_parse_mode }}"
                   disable_notification: "{{ input_telegram_silent }}"
                   inline_keyboard: "{{ tg_keyboard }}"
 
