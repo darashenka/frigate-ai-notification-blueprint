@@ -662,6 +662,59 @@ action:
           {% else %}/api/frigate/review?camera={{ camera }}&id={{ id }}{% endif %}
         {% endif %}
 
+      # --- Telegram URLs ---------------------------------------------------------
+      # telegram_bot downloads the photo SERVER-SIDE (Home Assistant fetches the bytes
+      # and uploads them to Telegram), so this base only has to be reachable by Home
+      # Assistant itself - not by your phone, and not from the internet. It must be
+      # absolute: a relative path fails with
+      #   "Request URL is missing an 'http://' or 'https://' protocol".
+      # Loopback is a safe last resort so the photo still sends when the user has
+      # configured no internal/external URL at all; the Frigate notification
+      # endpoints are unauthenticated, so no token is needed.
+      telegram_fetch_base: >-
+        {% set ns = namespace(v='') %}
+        {% for c in [local_url, base_url, 'http://127.0.0.1:8123'] %}
+          {% set u = c | default('', true) | string | trim %}
+          {% if ns.v == '' and (u.startswith('http://') or u.startswith('https://')) %}{% set ns.v = u %}{% endif %}
+        {% endfor %}
+        {{ ns.v | regex_replace('/+$', '') }}
+
+      # Base for links the USER taps, so loopback is useless here. Prefer the external
+      # URL, then the internal one; if neither is absolute, emit no links at all
+      # rather than a relative path that cannot work outside a browser session.
+      telegram_link_base: >-
+        {% set ns = namespace(v='') %}
+        {% for c in [base_url, local_url] %}
+          {% set u = c | default('', true) | string | trim %}
+          {% if ns.v == '' and (u.startswith('http://') or u.startswith('https://')) %}{% set ns.v = u %}{% endif %}
+        {% endfor %}
+        {{ ns.v | regex_replace('/+$', '') }}
+
+      tg_photo_url: "{{ telegram_fetch_base ~ thumbnail_path }}"
+
+      # Always the MP4 - never the iOS HLS stream, which Telegram cannot play.
+      tg_clip_url: "{{ (telegram_link_base ~ clip_path) if telegram_link_base else '' }}"
+
+      tg_frigate_url: >-
+        {% set u = frigate_review_url | trim %}
+        {% if u.startswith('http://') or u.startswith('https://') %}{{ u }}
+        {% elif telegram_link_base %}{{ telegram_link_base ~ u }}
+        {% else %}{{ '' }}{% endif %}
+
+      # Telegram renders a tappable button only when the value starts with "https://"
+      # (see _make_row_inline_keyboard in telegram_bot/bot.py) - an http:// value would
+      # become a dead callback button. So: https -> inline button, plain http -> plain
+      # caption line (Telegram auto-links bare URLs), unresolved -> dropped entirely.
+      tg_cands: "{{ [['View Clip', tg_clip_url], ['Open Frigate', tg_frigate_url]] }}"
+      tg_keyboard: >-
+        {% set ns = namespace(row=[]) %}
+        {% for b in tg_cands %}{% if b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
+        {{ [ns.row] if ns.row else [] }}
+      tg_links: >-
+        {% set ns = namespace(t=[]) %}
+        {% for b in tg_cands %}{% if b[1].startswith('http://') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
+        {{ ns.t | join('\n') }}
+
       update_thumbnail: true
       alert_once: true
       ended: false
@@ -865,27 +918,10 @@ action:
               - condition: template
                 value_template: "{{ telegram_enabled }}"
             then:
-              - variables:
-                  tg_cands: >-
-                    {{ [['View Clip', view_clip_uri_initial | trim],
-                        ['Open Frigate', frigate_review_url | trim]] }}
-                  # Telegram only renders a tappable button when the value starts with
-                  # "https://" (see _make_row_inline_keyboard in telegram_bot/bot.py).
-                  # An http:// or relative URL would become a dead callback button, so
-                  # those are appended to the caption as plain text instead - Telegram
-                  # auto-links bare URLs, so they stay clickable either way.
-                  tg_keyboard: >-
-                    {% set ns = namespace(row=[]) %}
-                    {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
-                    {{ [ns.row] if ns.row else [] }}
-                  tg_links: >-
-                    {% set ns = namespace(t=[]) %}
-                    {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
-                    {{ ns.t | join('\n') }}
               - action: telegram_bot.send_photo
                 data:
                   entity_id: "{{ telegram_list }}"
-                  url: "{{ thumbnail_url }}?t={{ now_ts }}"
+                  url: "{{ tg_photo_url }}?t={{ now_ts }}"
                   caption: |-
                     {{ title | trim }}
                     {{ message | trim }}
@@ -1205,22 +1241,10 @@ action:
                     - condition: template
                       value_template: "{{ telegram_enabled }}"
                   then:
-                    - variables:
-                        tg_cands: >-
-                          {{ [['View Clip', view_clip_uri_update | trim],
-                              ['Open Frigate', frigate_review_url | trim]] }}
-                        tg_keyboard: >-
-                          {% set ns = namespace(row=[]) %}
-                          {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
-                          {{ [ns.row] if ns.row else [] }}
-                        tg_links: >-
-                          {% set ns = namespace(t=[]) %}
-                          {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
-                          {{ ns.t | join('\n') }}
                     - action: telegram_bot.send_photo
                       data:
                         entity_id: "{{ telegram_list }}"
-                        url: "{{ thumbnail_url }}?t={{ thumb_ts_update }}"
+                        url: "{{ tg_photo_url }}?t={{ thumb_ts_update }}"
                         caption: |-
                           {{ title | trim }}
                           {{ message | trim }}
@@ -1366,22 +1390,10 @@ action:
               - condition: template
                 value_template: "{{ telegram_enabled }}"
             then:
-              - variables:
-                  tg_cands: >-
-                    {{ [['View Clip', clip_url | trim],
-                        ['Open Frigate', frigate_review_url | trim]] }}
-                  tg_keyboard: >-
-                    {% set ns = namespace(row=[]) %}
-                    {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
-                    {{ [ns.row] if ns.row else [] }}
-                  tg_links: >-
-                    {% set ns = namespace(t=[]) %}
-                    {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
-                    {{ ns.t | join('\n') }}
               - action: telegram_bot.send_photo
                 data:
                   entity_id: "{{ telegram_list }}"
-                  url: "{{ thumbnail_url }}?t={{ now_ts }}"
+                  url: "{{ tg_photo_url }}?t={{ now_ts }}"
                   caption: |-
                     {{ title | trim }}
                     {{ message | trim }}
@@ -1555,22 +1567,10 @@ action:
               - condition: template
                 value_template: "{{ telegram_enabled }}"
             then:
-              - variables:
-                  tg_cands: >-
-                    {{ [['View Clip', clip_url | trim],
-                        ['Open Frigate', frigate_review_url | trim]] }}
-                  tg_keyboard: >-
-                    {% set ns = namespace(row=[]) %}
-                    {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
-                    {{ [ns.row] if ns.row else [] }}
-                  tg_links: >-
-                    {% set ns = namespace(t=[]) %}
-                    {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
-                    {{ ns.t | join('\n') }}
               - action: telegram_bot.send_photo
                 data:
                   entity_id: "{{ telegram_list }}"
-                  url: "{{ thumbnail_url }}?t={{ now_ts }}"
+                  url: "{{ tg_photo_url }}?t={{ now_ts }}"
                   caption: |-
                     {{ title | trim }}
                     {{ message | trim }}

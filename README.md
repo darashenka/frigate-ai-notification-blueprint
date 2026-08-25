@@ -122,19 +122,35 @@ Under **Telegram Options**:
   swallow the formatting characters.
 - **Send Silently** - delivers without a notification sound, for when Telegram is a secondary/log channel.
 
-### ⚠️ Your HA URL must be HTTPS for buttons
+### ⚠️ URLs: what you get depends on how HA is reachable
 
-Home Assistant only renders an inline button as a tappable link when the URL starts with **`https://`** -
-this is a hard check in the integration's
+The photo and the links resolve **independently**, because they're fetched by different parties.
+
+**The photo** is downloaded by *Home Assistant itself*, which then uploads the bytes to Telegram -
+Telegram never touches your URL. So it only needs an address HA can reach. The blueprint uses, in order:
+your internal URL → your external URL → `http://127.0.0.1:8123` as a last resort. That last fallback means
+**the photo sends even if you've configured no URLs at all**. (If HA runs on a non-default port, set
+**Base URL** so the fallback isn't needed.)
+
+**The links** are tapped by *you*, so loopback is useless and relative paths can't work. Here the blueprint
+uses your external URL → internal URL, and if neither is set it emits **no links at all** rather than
+shipping a broken relative path.
+
+Then, for whatever link URL it ended up with:
+
+| Your HA URL | Photo | View Clip / Open Frigate |
+|---|---|---|
+| `https://...` (e.g. Nabu Casa) | ✅ | ✅ real inline buttons |
+| `http://192.168.1.5:8123` | ✅ | ✅ plain-text links in the caption (still tappable) |
+| nothing configured | ✅ via loopback | ❌ omitted |
+
+Why the middle row isn't buttons: Home Assistant only renders an inline button as a link when the URL
+starts with **`https://`** - a hard check in
 [`_make_row_inline_keyboard`](https://github.com/home-assistant/core/blob/dev/homeassistant/components/telegram_bot/bot.py).
-An `http://` or relative URL would become a dead button that does nothing.
+An `http://` value would become a dead button that does nothing, so the blueprint drops it to a plain
+caption line instead; Telegram auto-links bare URLs, so you lose the button, not the link.
 
-So if your **Base URL** is plain `http://` (e.g. `http://192.168.1.5:8123`), the blueprint **omits the
-buttons** and appends the links to the caption as plain text instead - Telegram auto-links bare URLs, so
-they stay clickable. You lose the buttons, not the links. Set an HTTPS external URL to get real buttons.
-
-Note the photo itself works fine over `http://`, because Home Assistant downloads the snapshot
-server-side and uploads it to Telegram rather than having Telegram fetch your URL.
+**To get real buttons**, set an HTTPS external URL (Settings → System → Network, or the **Base URL** input).
 
 > **Note on noise:** Telegram has no concept of notification tags, so the update loop can't quietly
 > replace an earlier message the way it does on your phone - each update arrives as a separate message.
