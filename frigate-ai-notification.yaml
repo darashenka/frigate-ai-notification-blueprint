@@ -2,7 +2,7 @@ blueprint:
   name: Frigate AI Notification
   author: sam2kb
   description: >
-    [0.3.9] A clean, low-noise blueprint for smart multi-camera alerts powered by Frigate and (optionally) LLMVision.
+    [0.4.0] A clean, low-noise blueprint for smart multi-camera alerts powered by Frigate and (optionally) LLMVision.
     It focuses on fast, relevant notifications with the right links and the right amount of detail - no spam.
   source_url: https://github.com/sam2kb/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
   domain: automation
@@ -86,11 +86,54 @@ blueprint:
 
     notify_device:
       name: Mobile Devices
-      description: Select devices (Home Assistant Companion app) to receive the notification.
+      description: >
+        Select devices (Home Assistant Companion app) to receive the notification.
+        Leave empty if you only want to notify the "Telegram Chats" selected below.
+      default: []
       selector:
         device:
           integration: mobile_app
           multiple: true
+
+    telegram_targets:
+      name: Telegram Chats
+      description: >
+        Optional. Select one or more Telegram chats to notify. These are the notify entities
+        created by the Telegram bot integration (Settings → Devices & Services → Telegram bot),
+        one per authorized chat. Each alert is sent as a photo with a caption and inline buttons.
+        Leave empty to disable Telegram entirely. Requires Home Assistant 2025.11 or newer.
+      default: []
+      selector:
+        entity:
+          filter:
+            domain: notify
+            integration: telegram_bot
+          multiple: true
+
+    telegram_options:
+      name: Telegram Options
+      icon: mdi:send
+      description: Fine-tune how Telegram messages are sent.
+      collapsed: true
+      input:
+        telegram_parse_mode:
+          name: Telegram Parse Mode
+          description: >
+            How Telegram should interpret the caption text. Leave on "plain_text" unless you
+            know your camera names and AI summaries never contain characters Telegram treats
+            as formatting (`_ * [ ]`) - those would otherwise break the message or be silently
+            swallowed.
+          default: plain_text
+          selector:
+            select:
+              options: [plain_text, html, markdown, markdownv2]
+        telegram_silent:
+          name: Send Silently
+          description: >
+            Deliver Telegram messages without a notification sound. Useful when Telegram is a
+            secondary/log channel and your phone already alerts via the Companion app.
+          default: false
+          selector: { boolean: {} }
 
     notification_customization:
       name: Notification Customization
@@ -383,6 +426,9 @@ action:
       input_camera_name_map: !input camera_name_map
       input_cooldown_datetime: !input cooldown_timestamp
       input_silence_table: !input silence_table
+      input_telegram_targets: !input telegram_targets
+      input_telegram_parse_mode: !input telegram_parse_mode
+      input_telegram_silent: !input telegram_silent
       payload: >-
         {{ trigger.payload_json | default({}, true) if trigger is defined else {} }}
       
@@ -528,6 +574,17 @@ action:
         {% elif sl is sequence and not (sl is string) %}{{ sl | join(', ') }}
         {% else %}{{ '' }}{% endif %}
       raw_device: !input notify_device
+
+      # Telegram notify entities (from the telegram_bot config entry), e.g.
+      # notify.telegram_bot_<bot_id>_<chat_id>. These are ENTITIES, not services:
+      # they are passed to telegram_bot.send_photo via its entity_id field.
+      telegram_list: "{{ input_telegram_targets | default([], true) | list }}"
+
+      # Guard every telegram_bot call with this. Never call the action with an empty
+      # entity_id: telegram_bot falls back to "the bot's first allowed chat" when no
+      # target is given, which would send to a chat the user never selected.
+      telegram_enabled: "{{ (telegram_list | count) > 0 }}"
+
       camera_name: >-
         {% set n = camera | replace('_', ' ') | title %}
         {% if input_expand %}{% set n = n | regex_replace('(?i)\\bcam\\b', 'Camera') %}{% endif %}
@@ -802,6 +859,50 @@ action:
                               behavior: textInput
                     - variables:
                         initial_sent: true
+
+          # Telegram: one photo message per event, with inline link buttons.
+          - if:
+              - condition: template
+                value_template: "{{ telegram_enabled }}"
+            then:
+              - variables:
+                  tg_cands: >-
+                    {{ [['View Clip', view_clip_uri_initial | trim],
+                        ['Open Frigate', frigate_review_url | trim]] }}
+                  # Telegram only renders a tappable button when the value starts with
+                  # "https://" (see _make_row_inline_keyboard in telegram_bot/bot.py).
+                  # An http:// or relative URL would become a dead callback button, so
+                  # those are appended to the caption as plain text instead - Telegram
+                  # auto-links bare URLs, so they stay clickable either way.
+                  tg_keyboard: >-
+                    {% set ns = namespace(row=[]) %}
+                    {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
+                    {{ [ns.row] if ns.row else [] }}
+                  tg_links: >-
+                    {% set ns = namespace(t=[]) %}
+                    {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
+                    {{ ns.t | join('\n') }}
+              - action: telegram_bot.send_photo
+                data:
+                  entity_id: "{{ telegram_list }}"
+                  url: "{{ thumbnail_url }}?t={{ now_ts }}"
+                  caption: |-
+                    {{ title | trim }}
+                    {{ message | trim }}
+                    {%- if tg_links %}
+                    {{ tg_links }}
+                    {%- endif %}
+                  parse_mode: "{{ input_telegram_parse_mode }}"
+                  disable_notification: "{{ input_telegram_silent }}"
+                  inline_keyboard: "{{ tg_keyboard }}"
+
+          # Record that a push went out. Set here (not inside the repeat above) because
+          # variables assigned inside a repeat sequence are scoped to that iteration and
+          # never reach the steps below - which also matters when no mobile device is
+          # selected and only Telegram is configured.
+          - variables:
+              initial_sent: >-
+                {{ (raw_device | default([], true) | count) > 0 or telegram_enabled }}
 
           # Auto 30s per-camera cooldown: write to silence table if present, else global fallback
           - choose:
@@ -1099,6 +1200,43 @@ action:
                       - variables:
                           update_sent: true
 
+                # Telegram: send the refreshed snapshot for this update
+                - if:
+                    - condition: template
+                      value_template: "{{ telegram_enabled }}"
+                  then:
+                    - variables:
+                        tg_cands: >-
+                          {{ [['View Clip', view_clip_uri_update | trim],
+                              ['Open Frigate', frigate_review_url | trim]] }}
+                        tg_keyboard: >-
+                          {% set ns = namespace(row=[]) %}
+                          {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
+                          {{ [ns.row] if ns.row else [] }}
+                        tg_links: >-
+                          {% set ns = namespace(t=[]) %}
+                          {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
+                          {{ ns.t | join('\n') }}
+                    - action: telegram_bot.send_photo
+                      data:
+                        entity_id: "{{ telegram_list }}"
+                        url: "{{ thumbnail_url }}?t={{ thumb_ts_update }}"
+                        caption: |-
+                          {{ title | trim }}
+                          {{ message | trim }}
+                          {%- if tg_links %}
+                          {{ tg_links }}
+                          {%- endif %}
+                        parse_mode: "{{ input_telegram_parse_mode }}"
+                        disable_notification: "{{ input_telegram_silent }}"
+                        inline_keyboard: "{{ tg_keyboard }}"
+
+                # Set at this level so it survives past the repeat above and is also true
+                # when only Telegram (no mobile devices) is configured.
+                - variables:
+                    update_sent: >-
+                      {{ (raw_device | default([], true) | count) > 0 or telegram_enabled }}
+
                 # After sending an update, record the best score we've announced so far
                 - choose:
                     - conditions:
@@ -1222,6 +1360,38 @@ action:
                         - action: "SILENCE_{{ this.entity_id }}__{{ camera }}"
                           title: Silence
                           behavior: textInput
+
+          # Telegram: final message for this event, clip should be ready by now
+          - if:
+              - condition: template
+                value_template: "{{ telegram_enabled }}"
+            then:
+              - variables:
+                  tg_cands: >-
+                    {{ [['View Clip', clip_url | trim],
+                        ['Open Frigate', frigate_review_url | trim]] }}
+                  tg_keyboard: >-
+                    {% set ns = namespace(row=[]) %}
+                    {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
+                    {{ [ns.row] if ns.row else [] }}
+                  tg_links: >-
+                    {% set ns = namespace(t=[]) %}
+                    {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
+                    {{ ns.t | join('\n') }}
+              - action: telegram_bot.send_photo
+                data:
+                  entity_id: "{{ telegram_list }}"
+                  url: "{{ thumbnail_url }}?t={{ now_ts }}"
+                  caption: |-
+                    {{ title | trim }}
+                    {{ message | trim }}
+                    {%- if tg_links %}
+                    {{ tg_links }}
+                    {%- endif %}
+                  parse_mode: "{{ input_telegram_parse_mode }}"
+                  disable_notification: "{{ input_telegram_silent }}"
+                  inline_keyboard: "{{ tg_keyboard }}"
+
           - choose:
               - conditions:
                   - condition: template
@@ -1379,6 +1549,38 @@ action:
                         - action: "SILENCE_{{ this.entity_id }}__{{ camera }}"
                           title: Silence
                           behavior: textInput
+
+          # Telegram: the AI summary, as a photo caption
+          - if:
+              - condition: template
+                value_template: "{{ telegram_enabled }}"
+            then:
+              - variables:
+                  tg_cands: >-
+                    {{ [['View Clip', clip_url | trim],
+                        ['Open Frigate', frigate_review_url | trim]] }}
+                  tg_keyboard: >-
+                    {% set ns = namespace(row=[]) %}
+                    {% for b in tg_cands %}{% if b[1] is string and b[1].startswith('https://') %}{% set ns.row = ns.row + [b] %}{% endif %}{% endfor %}
+                    {{ [ns.row] if ns.row else [] }}
+                  tg_links: >-
+                    {% set ns = namespace(t=[]) %}
+                    {% for b in tg_cands %}{% if not (b[1] is string and b[1].startswith('https://')) and ((b[1] | string | trim) != '') %}{% set ns.t = ns.t + [b[0] ~ ': ' ~ b[1]] %}{% endif %}{% endfor %}
+                    {{ ns.t | join('\n') }}
+              - action: telegram_bot.send_photo
+                data:
+                  entity_id: "{{ telegram_list }}"
+                  url: "{{ thumbnail_url }}?t={{ now_ts }}"
+                  caption: |-
+                    {{ title | trim }}
+                    {{ message | trim }}
+                    {%- if tg_links %}
+                    {{ tg_links }}
+                    {%- endif %}
+                  parse_mode: "{{ input_telegram_parse_mode }}"
+                  disable_notification: "{{ input_telegram_silent }}"
+                  inline_keyboard: "{{ tg_keyboard }}"
+
           - delay: "{{ cooldown_td }}"
 
 mode: parallel

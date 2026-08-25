@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented here.
 
+## [0.4.0] - 2026-08-25
+- Add Telegram support via a new `Telegram Chats` input. Select the per-chat notify entities created by the Telegram bot integration (`notify.telegram_bot_<bot_id>_<chat_id>`) and each alert is sent with `telegram_bot.send_photo`: the Frigate snapshot, title and message as the caption, and inline `View Clip` / `Open Frigate` buttons. Applies to initial, update, final, and LLM summary notifications. Requires Home Assistant 2025.11+ (when Telegram notify entities were added).
+- Add `Telegram Options` section: `Parse Mode` (defaults to `plain_text` so camera names and AI summaries containing `_ * [ ]` can't break or silently mangle the message) and `Send Silently` (`disable_notification`).
+- Inline buttons are only emitted for `https://` URLs, because Home Assistant's `_make_row_inline_keyboard` only treats those as links - an `http://` or relative URL would render a dead button. When the resolved URL isn't HTTPS the links are appended to the caption as plain text instead, which Telegram auto-links.
+- Telegram calls are skipped entirely when no chat is selected, rather than letting `telegram_bot` fall back to "the bot's first allowed chat" and message somewhere the user never chose.
+- `Mobile Devices` is now optional (defaults to empty), so a Telegram-only setup is possible.
+- Fix `initial_sent` / `update_sent` being assigned inside a `repeat` sequence, where the value was scoped to the iteration and never reached the steps that depend on it. This left the auto per-camera cooldown and the announced-score dedupe inert; both now also work when only Telegram is configured.
+
 ## [0.3.9] - 2026-07-16
 - Add optional AI Description Log Helper (`input_text`) under LLMVision Tweaks. When configured, every LLM-generated summary is persisted to the helper with timestamp, camera, and label. Display it on any dashboard with a markdown card for a scrollable event log.
 

@@ -16,6 +16,7 @@
 
 - **Multi-camera**: monitor one or many Frigate cameras from a single automation.
 - **Multi-device notifications**: send to any number of mobile devices.
+- **Telegram (optional)**: mirror every alert to one or more Telegram chats as a photo with a caption and inline link buttons, alongside (or instead of) the Companion app.
 - **iOS-optimized playback**: uses **HLS (.m3u8)** for live/clip viewing on iOS when enabled.
 - **Action buttons**:
   - **View Clip** opens the event clip
@@ -43,10 +44,11 @@
 
 - **Frigate** set up with MQTT events
 - **Home Assistant 2024.6+**
-- **Home Assistant Companion App** on your phone (for notifications)
+- **Home Assistant Companion App** on your phone (for rich notifications), **or** a configured Telegram bot
 
 **Optional:**
 - **LLMVision** provider (leave blank to disable AI entirely)
+- **Telegram bot** (optional): the [Telegram bot integration](https://www.home-assistant.io/integrations/telegram_bot/) set up via the UI. Requires **HA 2025.11+**, which is when per-chat notify entities were added.
 - **Input helpers** create in the same automation edit screen:
   - `input_datetime` for a **global cooldown** (optional, NOT recommended)
   - `input_text` for the **per-camera silence table** (optional, recommended)
@@ -60,6 +62,7 @@
 
 1. **Import** the blueprint and **create an automation** from it.  
 2. **Pick your cameras** and **notification devices**.  
+   (Optional) Pick **Telegram Chats** - see [Telegram](#-telegram). You can leave **Mobile Devices** empty to send only to Telegram.  
 3. (Optional) Add **Camera name override map** if your HA camera entity ids do not match Frigate camera names.  
 4. (Optional) Turn on **Require zones on initial send** if you want to avoid early notifications before zones populate.  
 5. (Optional) Turn on **iOS Notification** if you send to iPhones/iPads - this enables the HLS stream path.  
@@ -92,6 +95,54 @@ The update loop only fires on meaningful changes (clip becomes ready, sub-label 
 - **Open Frigate** → opens `/review?camera=...&id=...`
 - **Silence** → mutes **just this camera** for X minutes (type a number);  
   if you *didn't* provide a silence table, it falls back to **global mute** (temporarily turns off this whole automation - all cameras!).
+
+---
+
+## 📨 Telegram
+
+Set up the [Telegram bot integration](https://www.home-assistant.io/integrations/telegram_bot/) through
+the UI first. It creates one **notify entity per authorized chat**, named like
+`notify.telegram_bot_<bot_id>_<chat_id>`. Pick one or more of those in **Telegram Chats** and they receive
+the same four alerts (initial, update, end, LLM summary) as your mobile devices.
+
+Leave **Mobile Devices** empty if you want Telegram to be the *only* destination.
+
+**What Telegram gets:** a real photo message via `telegram_bot.send_photo` - the Frigate snapshot, with
+the title and message as the caption, plus inline **View Clip** and **Open Frigate** buttons.
+
+**What it doesn't get:** the **Silence** button and per-camera card collapsing. Those rely on
+Companion-app notification actions and tags, which have no Telegram equivalent.
+
+### Options
+
+Under **Telegram Options**:
+
+- **Parse Mode** - defaults to `plain_text`. Only switch to `markdown`/`html` if you're sure your camera
+  names and AI summaries never contain `_ * [ ]`; Telegram would otherwise reject the message or silently
+  swallow the formatting characters.
+- **Send Silently** - delivers without a notification sound, for when Telegram is a secondary/log channel.
+
+### ⚠️ Your HA URL must be HTTPS for buttons
+
+Home Assistant only renders an inline button as a tappable link when the URL starts with **`https://`** -
+this is a hard check in the integration's
+[`_make_row_inline_keyboard`](https://github.com/home-assistant/core/blob/dev/homeassistant/components/telegram_bot/bot.py).
+An `http://` or relative URL would become a dead button that does nothing.
+
+So if your **Base URL** is plain `http://` (e.g. `http://192.168.1.5:8123`), the blueprint **omits the
+buttons** and appends the links to the caption as plain text instead - Telegram auto-links bare URLs, so
+they stay clickable. You lose the buttons, not the links. Set an HTTPS external URL to get real buttons.
+
+Note the photo itself works fine over `http://`, because Home Assistant downloads the snapshot
+server-side and uploads it to Telegram rather than having Telegram fetch your URL.
+
+> **Note on noise:** Telegram has no concept of notification tags, so the update loop can't quietly
+> replace an earlier message the way it does on your phone - each update arrives as a separate message.
+> If a busy camera makes the chat noisy, raise **Minimum detection score**, enable **Require clip ready**,
+> or turn on **Send Silently**.
+
+All your existing filters still apply first - zones, labels, score, silence, and cooldowns are evaluated
+before anything is sent, so Telegram only ever sees alerts that passed the same gates.
 
 ---
 
