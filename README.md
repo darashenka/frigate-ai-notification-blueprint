@@ -2,7 +2,9 @@
 ---
 <sup>Rewritten and improved version of the original by [@zacharyd3](https://github.com/zacharyd3/Frigate-Vision).</sup>
 
-**Frigate AI Notification** sends multi-camera alerts from **Frigate**, with optional descriptions from **Frigate GenAI** or **LLMVision**. Detection, zone and face filters help you control which events produce notifications.
+**Frigate AI Notification** sends multi-camera alerts from **Frigate** to the Companion app and/or **Telegram**, with optional descriptions from **Frigate GenAI** or **LLMVision**. Detection, zone and face filters and your own conditions control which events produce notifications.
+
+> This branch is the Telegram fork (`1.2.1-tg1`): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
 
 ---
 
@@ -11,6 +13,27 @@
 Version `1.2.1` is available on `main` and requires Home Assistant 2026.3+. It fixes overlapping AI waits, native descriptions arriving during notification delivery, and concurrent camera mutes. Existing inputs and helpers need no changes. See the [compatibility notes and known limits](docs/frigate-0.18-compatibility.md) for verification and installation checks.
 
 [![Open your Home Assistant instance and import the blueprint.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fsam2kb%2Ffrigate-ai-notification-blueprint%2Fblob%2Fmain%2Ffrigate-ai-notification.yaml)
+
+---
+
+## Upgrading from the 0.4.x Telegram fork
+
+This version ports the fork's additions to upstream 1.2.1: Telegram chats, Telegram Options, the Telegram
+Silence buttons, Additional Conditions, optional Mobile Devices, the `fox`/`bear` label suggestions and
+`continue_on_error` on Telegram sends. Their input names are unchanged, so saved automations keep their
+values. Read **Upgrading from 0.3.x** below as well - all of upstream's v1 changes apply. Differences from
+0.4.x:
+
+- Requires Home Assistant 2026.3+.
+- Home Assistant's configured internal/external URLs are no longer detected automatically. Set **External
+  Base URL** or **Internal Base URL** (under Advanced Options) to get Telegram link buttons.
+- The **Home Assistant** button is replaced by **View Live** (camera more-info dialog) and, when a
+  dashboard is set, **View Summary**. **Open Frigate** now opens the **Frigate Instance URL** itself.
+- Silence buttons carry the automation id, so with several automations only the sender reacts.
+- Quiet updates and AI summaries arrive without a sound.
+- Additional Conditions are checked for every MQTT message, not only for the first one of an event.
+- The short automatic per-camera mute after each alert is gone (upstream v1); use camera activity
+  timers for one alert per activity window.
 
 ---
 
@@ -34,6 +57,8 @@ Home Assistant 2026.3+ is the supported minimum. The Temperature input is deprec
 
 - **Multi-camera**: monitor one or many Frigate cameras from a single automation.
 - **Multi-device notifications**: send to any number of mobile devices.
+- **Telegram (optional)**: mirror every alert to one or more Telegram chats as a photo with a caption, link buttons and Silence buttons, alongside (or instead of) the Companion app.
+- **Additional conditions (optional)**: gate events with any Home Assistant condition, e.g. only notify when nobody is home.
 - **iOS playback**: uses MP4 with added clip context. With context set to zero and iOS Notification enabled, Apple devices use HLS. View Live opens the camera entity in HA.
 - **Action buttons**:
   - **View Clip** opens the event clip
@@ -62,7 +87,7 @@ Home Assistant 2026.3+ is the supported minimum. The Temperature input is deprec
 
 - **Frigate** set up with MQTT events and the **Frigate Home Assistant integration**
 - **Home Assistant 2026.3+** (matches the verified Frigate integration's minimum)
-- **Home Assistant Companion App** on your phone (for notifications)
+- **Home Assistant Companion App** on your phone (for notifications), **or** the [Telegram bot integration](https://www.home-assistant.io/integrations/telegram_bot/) set up via the UI
 
 Frigate 0.18 event fields and notification media routes are covered by the [compatibility checks](docs/frigate-0.18-compatibility.md). Enable Frigate recording retention if you want event clips and LLMVision video analysis.
 
@@ -80,7 +105,7 @@ Frigate 0.18 event fields and notification media routes are covered by the [comp
 ## 🚀 Quick Start
 
 1. **Import** the blueprint and **create an automation** from it.
-2. **Pick your cameras** and **notification devices**.
+2. **Pick your cameras** and **notification devices**. (Optional) Pick **Telegram Chats** - see [Telegram](#-telegram); you can leave **Mobile Devices** empty to send only to Telegram. (Optional) Add **Additional Conditions** - see [Additional Conditions](#-additional-conditions).
 3. (Optional) Add **Camera name override map** if your HA camera entity ids do not match Frigate camera names.
 4. (Optional) Turn on **Require Zone Data** if you want to wait for zones to populate.
 5. (Optional) Turn on **iOS Notification** for extra Apple actions and HLS playback when Clip context is zero. With context enabled, both platforms use MP4. Android recipients keep three action buttons.
@@ -149,6 +174,119 @@ The blueprint handles MQTT `new`, `update` and `end` messages directly. Grouping
   if you *didn't* provide a silence table, it falls back to **global mute** (temporarily turns off this whole automation - all cameras!).
 
 Android supports three action buttons: View Clip, View Live, and Silence. If a summary dashboard URL is configured, View Summary replaces View Live. With iOS Notification enabled, Apple devices also receive View Live and Open Frigate when configured. The device registry's manufacturer identifies Apple recipients, so one automation can send to both platforms.
+
+---
+
+## 📨 Telegram
+
+Set up the [Telegram bot integration](https://www.home-assistant.io/integrations/telegram_bot/) through
+the UI first. It creates one **notify entity per authorized chat**, named like
+`notify.telegram_bot_<bot_id>_<chat_id>`. Pick one or more of those in **Telegram Chats** and they receive
+the same alerts as your mobile devices: the first alert, meaningful updates (clip ready, newly eligible
+detection), END and the AI summary. Camera activity timers reduce this to one alert per activity window.
+
+Leave **Mobile Devices** empty if you want Telegram to be the *only* destination. With no chat selected,
+the blueprint makes no Telegram calls at all.
+
+**What Telegram gets:** a photo message via `telegram_bot.send_photo` - the Frigate thumbnail, with the
+title and message as the caption, plus an inline keyboard:
+
+```
+[ View Clip ]      [ View Live ]
+[ Open Frigate ]   [ View Summary ]
+[ Silence 30m ] [ 3h ] [ 12h ]
+```
+
+- **View Clip** opens the padded MP4 clip (Telegram cannot play HLS); without a recording it becomes
+  **View Snapshot**.
+- **View Live** opens the camera's more-info dialog in Home Assistant.
+- **Open Frigate** appears when **Frigate Instance URL** is set, **View Summary** when an **Event Summary
+  Dashboard** is set.
+- The **Silence** row appears when a **Per-camera silence helper** is set.
+
+Telegram has no notification tags, so an update arrives as a new message instead of replacing the card.
+Quiet updates (activity-window refreshes, AI summaries) are sent with `disable_notification`, so only the
+first alert of a window makes a sound. Long AI summaries are trimmed to fit Telegram's 1024-character
+caption limit. A failed Telegram call (for example a thumbnail that is not ready yet) is logged and does
+not stop the run, so cooldowns, the mobile notifications and the AI summary still go out.
+
+### 🔕 The Silence buttons
+
+Tapping **Silence 30m / 3h / 12h** mutes *that camera* for the chosen duration, writing to the same
+per-camera silence helper the Companion app's Silence action uses - so muting from Telegram also silences
+your phone, and vice versa. Telegram shows a short confirmation on the button.
+
+These are **callback** buttons rather than links, so they have no HTTPS requirement. Their data is
+`fsil|<automation id>|<camera>|<minutes>` (at most 64 bytes; the row is left out if a very long camera name
+would exceed that). `telegram_callback` is a global event, so every automation created from this blueprint
+receives every press; only the automation that sent the button acts on it. Buttons sent by the 0.4.x fork
+(`fsil|<camera>|<minutes>`) still work for any automation that monitors that camera.
+
+### Options
+
+Under **Telegram Options**:
+
+- **Caption Format** - `plain_text` (default) sends the caption as-is. `html` renders the title in bold
+  and escapes `& < >` for you, so camera names and AI summaries are safe either way.
+- **Send Silently** - delivers every Telegram message without a sound. Useful when Telegram is a
+  secondary/log channel and your phone already alerts via the Companion app.
+
+> **Telegram's markdown modes are deliberately not offered.** MarkdownV2 reserves 16 characters -
+> including `.` - and rejects the *entire message* if any appear unescaped, so an ordinary sentence like
+> `Person detected by Yard.` fails with `Can't parse entities: character '.' is reserved`. Use `html` if
+> you want formatting; it needs only three characters escaped, which the blueprint does for you.
+
+### ⚠️ URLs: what you get depends on how HA is reachable
+
+The photo and the links resolve **independently**, because they're fetched by different parties.
+
+**The photo** is downloaded by *Home Assistant itself*, which then uploads the bytes to Telegram, so it
+only needs an address HA can reach: **Internal Base URL** → **External Base URL** →
+`http://127.0.0.1:8123`. The photo therefore sends even with no URL configured. If HA does not listen on
+port 8123 locally, set **Internal Base URL**.
+
+**The links** are tapped by *you*, so they need an absolute address: **External Base URL** → **Internal
+Base URL** (the same order as the mobile links). Home Assistant's own configured URLs are not detected
+automatically, so set one of these inputs to get links.
+
+| Base URL input | Photo | Links |
+|---|---|---|
+| `https://...` | ✅ | ✅ inline buttons |
+| `http://192.168.1.5:8123` | ✅ | ✅ plain-text links in the caption (still tappable) |
+| nothing configured | ✅ via loopback | ❌ omitted |
+
+Home Assistant only renders an inline button as a link when the URL starts with **`https://`** (see
+[`_make_row_inline_keyboard`](https://github.com/home-assistant/core/blob/dev/homeassistant/components/telegram_bot/bot.py)).
+An `http://` value would become a dead button, so the blueprint puts it on a caption line instead;
+Telegram auto-links bare URLs.
+
+All other filters still apply first - zones, labels, score, faces, silence, cooldowns and Additional
+Conditions are evaluated before anything is sent.
+
+---
+
+## 🧩 Additional Conditions
+
+**Additional Conditions** takes any Home Assistant conditions (state, numeric state, time, template, ...).
+All of them must pass before a Frigate event message is processed; leave the field empty to always notify.
+They are checked for every `new`, `update` and `end` message, so once a condition fails, the remaining
+updates, the END card and the AI analysis of that event are skipped as well.
+
+Notification actions (the Companion app's **Silence**), Telegram button presses and native Frigate
+descriptions for events that already passed are handled regardless of these conditions.
+
+**Example - people only, and only when nobody is home:** create a second automation from this blueprint
+with **Labels** = `person` and this condition (a `group` of `person` entities is `not_home` only when
+every member is away):
+
+```yaml
+- condition: state
+  entity_id: group.family
+  state: not_home
+```
+
+Give each automation its own **Global cooldown** helper (or none), otherwise they throttle each other.
+With **Debugging** on, a skipped message is logged as `Additional conditions not met`.
 
 ---
 

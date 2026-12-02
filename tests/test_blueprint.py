@@ -159,6 +159,9 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.ai_failures = 0
         self.ai_result = {"title": "Delivery", "response_text": "A person leaves a parcel."}
         self.fail_other_phone = True
+        self.telegram = []
+        self.telegram_answers = []
+        self.fail_telegram = False
         self.delay_hook = None
         self.ai_hook = None
 
@@ -172,6 +175,14 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
 
         async def log(call):
             self.logs.append(dict(call.data))
+
+        async def send_photo(call):
+            self.telegram.append(dict(call.data))
+            if self.fail_telegram:
+                raise HomeAssistantError("Telegram photo URL returned 404")
+
+        async def answer_callback(call):
+            self.telegram_answers.append(dict(call.data))
 
         async def analyzer(call):
             self.ai_calls.append(dict(call.data))
@@ -196,6 +207,8 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("notify", "mobile_app_phone", notify)
         self.hass.services.async_register("notify", "mobile_app_other_phone", fail_notify)
         self.hass.services.async_register("logbook", "log", log)
+        self.hass.services.async_register("telegram_bot", "send_photo", send_photo)
+        self.hass.services.async_register("telegram_bot", "answer_callback_query", answer_callback)
         self.hass.services.async_register("persistent_notification", "create", log)
         self.hass.services.async_register("test", "advance_time", advance)
         self.hass.services.async_register("llmvision", "video_analyzer", analyzer, supports_response=SupportsResponse.ONLY)
@@ -208,7 +221,7 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.entity_clock_patch.stop()
         self.temp.cleanup()
 
-    async def run_event(self, kind="new", before=None, after=None, inputs=None, mobile=None):
+    async def run_event(self, kind="new", before=None, after=None, inputs=None, mobile=None, telegram=None):
         selected = defaults() | (inputs or {})
         selected["notify_device"] = [self.devices.get(device, device) for device in selected["notify_device"]]
         config = materialize(selected)
@@ -219,6 +232,8 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         trigger = {"id": "frigate-event", "payload_json": {"type": kind, "before": before or {}, "after": after if after is not None else tracked()}}
         if mobile is not None:
             trigger = {"id": "mobile-action", "event": SimpleNamespace(data=mobile)}
+        if telegram is not None:
+            trigger = {"id": "telegram-action", "event": SimpleNamespace(data=telegram)}
         await script.async_run({"trigger": trigger, "this": self.hass.states.get("automation.frigate_test")}, context=Context())
         return script
 
@@ -1227,6 +1242,151 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         await self.run_event(after=tracked(camera="other_camera"))
         await self.run_event(kind="invalid")
         self.assertEqual(self.notifications, [])
+
+
+    # --- Telegram, Additional Conditions and optional mobile devices (fork 1.2.1-tg1) ---
+
+    def telegram_inputs(self, **changes):
+        return {"telegram_targets": ["notify.telegram_bot_1_2"], "local_url": "https://ha.example/"} | changes
+
+    async def test_telegram_photo_caption_buttons_and_silence_row(self):
+        await self.run_event(inputs=self.telegram_inputs(silence_table="input_text.silence", telegram_parse_mode="html"))
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(len(self.telegram), 1)
+        sent = self.telegram[0]
+        event_id = tracked()["id"]
+        self.assertEqual(sent["entity_id"], ["notify.telegram_bot_1_2"])
+        self.assertTrue(sent["url"].startswith(f"https://ha.example/api/frigate/notifications/{event_id}/thumbnail.jpg?t="))
+        self.assertEqual(sent["caption"], "<b>Person detected</b>\nPerson detected by Front Door.")
+        self.assertEqual(sent["parse_mode"], "html")
+        self.assertFalse(sent["disable_notification"])
+        self.assertEqual(sent["inline_keyboard"], [
+            [["View Clip", f"https://ha.example/api/frigate/notifications/{event_id}/front_door/clip.mp4?padding=10"],
+             ["View Live", "https://ha.example/?more-info-entity-id=camera.front_door"]],
+            [["Silence 30m", "fsil||front_door|30"], ["3h", "fsil||front_door|180"], ["12h", "fsil||front_door|720"]],
+        ])
+
+    async def test_telegram_only_setup_without_mobile_devices_or_urls(self):
+        self.assertEqual(BLUEPRINT["blueprint"]["input"]["notify_device"]["default"], [])
+        await self.run_event(inputs={"notify_device": [], "telegram_targets": ["notify.telegram_bot_1_2"]})
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(len(self.telegram), 1)
+        # HA downloads the photo itself, so loopback works; no absolute link base means no buttons.
+        self.assertTrue(self.telegram[0]["url"].startswith("http://127.0.0.1:8123/api/frigate/notifications/"))
+        self.assertEqual(self.telegram[0]["inline_keyboard"], [])
+        self.assertEqual(self.telegram[0]["caption"], "Person detected\nPerson detected by Front Door.")
+        self.assertEqual(self.telegram[0]["parse_mode"], "plain_text")
+
+    async def test_no_telegram_chats_sends_nothing_to_telegram(self):
+        await self.run_event(inputs={"local_url": "https://ha.example"})
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.telegram, [])
+
+    async def test_telegram_http_links_are_caption_text_not_dead_buttons(self):
+        await self.run_event(inputs=self.telegram_inputs(local_url="", base_url="http://ha.lan:8123", frigate_url="https://frigate.example"))
+        sent = self.telegram[0]
+        self.assertTrue(sent["url"].startswith("http://ha.lan:8123/api/frigate/notifications/"))
+        self.assertEqual(sent["inline_keyboard"], [[["Open Frigate", "https://frigate.example"]]])
+        self.assertIn("\nView Clip: http://ha.lan:8123/api/frigate/notifications/", sent["caption"])
+        self.assertIn("\nView Live: http://ha.lan:8123/?more-info-entity-id=camera.front_door", sent["caption"])
+
+    async def test_telegram_html_escapes_ai_summary_and_summary_is_quiet(self):
+        self.ai_result = {"title": "Cat & <dog>", "response_text": "A cat <runs> & jumps."}
+        await self.run_event("end", inputs=self.telegram_inputs(provider="test", telegram_parse_mode="html"))
+        self.assertEqual(len(self.telegram), 2)
+        summary = self.telegram[-1]
+        self.assertEqual(summary["caption"].split("\n")[:2], ["<b>Cat &amp; &lt;dog&gt;</b>", "A cat &lt;runs&gt; &amp; jumps."])
+        self.assertFalse(self.telegram[0]["disable_notification"])
+        self.assertTrue(summary["disable_notification"])
+
+    async def test_telegram_long_summary_fits_the_caption_limit(self):
+        self.ai_result = {"title": "Long", "response_text": "& " * 1000}
+        await self.run_event("end", inputs=self.telegram_inputs(provider="test", telegram_parse_mode="html", local_url="", base_url="http://ha.lan:8123"))
+        caption = self.telegram[-1]["caption"]
+        self.assertLessEqual(len(caption), 1024)
+        self.assertIn("\nView Clip: http://ha.lan:8123/", caption)
+        self.assertIn("…", caption)
+        self.assertNotRegex(caption, r"&[a-z]*…")
+
+    async def test_telegram_send_silently_applies_to_every_message(self):
+        await self.run_event(inputs=self.telegram_inputs(telegram_silent=True))
+        self.assertTrue(self.telegram[0]["disable_notification"])
+
+    async def test_telegram_failure_does_not_abort_cooldown_or_ai(self):
+        self.fail_telegram = True
+        await self.run_event("end", inputs=self.telegram_inputs(provider="test", cooldown_timestamp="input_datetime.cooldown"))
+        self.assertEqual(len(self.telegram), 2)
+        self.assertEqual(len(self.ai_calls), 1)
+        self.assertEqual(len(self.notifications), 2)
+        self.assertEqual(self.notifications[-1]["message"], "A person leaves a parcel.")
+        self.assertEqual(self.hass.states.get("input_datetime.cooldown").attributes["timestamp"], self.clock.timestamp())
+
+    async def test_telegram_silence_callback_acts_only_for_its_own_automation_and_cameras(self):
+        inputs = {"silence_table": "input_text.silence"}
+        for data in ("fsil|1234|front_door|30", "fsil||back_yard|30", "other|front_door|30", "fsil||front_door|0"):
+            await self.run_event(telegram={"id": "q", "data": data}, inputs=inputs)
+        self.assertEqual(self.hass.states.get("input_text.silence").state, "{}")
+        self.assertEqual(self.telegram_answers, [])
+        await self.run_event(telegram={"id": "q1", "data": "fsil||front_door|180"}, inputs=inputs)
+        self.assertEqual(json.loads(self.hass.states.get("input_text.silence").state)["front_door"], int(self.clock.timestamp()) + 10800)
+        self.assertEqual(self.telegram_answers, [{"callback_query_id": "q1", "message": "Silenced front_door for 3 hours."}])
+        # Buttons sent by 0.4.x carry no automation id.
+        await self.run_event(telegram={"id": "q2", "data": "fsil|front_door|30"}, inputs=inputs | {"camera": ["camera.front_door", "camera.back_yard"]})
+        self.assertEqual(self.telegram_answers[-1]["message"], "Silenced front_door for 30 minutes.")
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(self.telegram, [])
+
+    async def test_telegram_callback_follows_camera_name_override(self):
+        inputs = {"silence_table": "input_text.silence", "camera": ["camera.front_door_2"], "camera_name_map": '{"camera.front_door_2":"front_door"}'}
+        await self.run_event(telegram={"id": "q", "data": "fsil||front_door|30"}, inputs=inputs)
+        self.assertIn("front_door", json.loads(self.hass.states.get("input_text.silence").state))
+
+    async def test_telegram_silence_row_needs_a_silence_table(self):
+        await self.run_event(inputs=self.telegram_inputs())
+        self.assertFalse(any(button[1].startswith("fsil|") for row in self.telegram[0]["inline_keyboard"] for button in row))
+
+    async def test_additional_conditions_gate_events_but_not_buttons(self):
+        conditions = [{"condition": "state", "entity_id": "input_boolean.busy", "state": "on"}]
+        inputs = self.telegram_inputs(extra_conditions=conditions, silence_table="input_text.silence", debug=True)
+        await self.run_event(inputs=inputs)
+        self.assertEqual(self.notifications, [])
+        self.assertEqual(self.telegram, [])
+        self.assertIn("Additional conditions not met", self.logs[-1]["message"])
+        # Silence buttons keep working while the conditions block events.
+        await self.run_event(mobile={"action": "SILENCE_automation.frigate_test__front_door", "reply_text": "5"}, inputs=inputs)
+        await self.run_event(telegram={"id": "q", "data": "fsil||back_yard|30"}, inputs=inputs | {"camera": ["camera.front_door", "camera.back_yard"]})
+        self.assertEqual(set(json.loads(self.hass.states.get("input_text.silence").state)), {"front_door", "back_yard"})
+        await self.hass.services.async_call("input_boolean", "turn_on", {"entity_id": "input_boolean.busy"}, blocking=True)
+        await self.hass.services.async_call("input_text", "set_value", {"entity_id": "input_text.silence", "value": "{}"}, blocking=True)
+        await self.run_event(inputs=inputs)
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(len(self.telegram), 1)
+
+    async def test_additional_conditions_default_to_always_notify(self):
+        self.assertEqual(BLUEPRINT["blueprint"]["input"]["extra_conditions"]["default"], [])
+        await self.run_event(inputs={"extra_conditions": []})
+        self.assertEqual(len(self.notifications), 1)
+
+    async def test_saved_0_4_fork_inputs_still_validate_and_notify(self):
+        saved = {
+            "camera": ["camera.front_door", "camera.back_yard"],
+            "labels": ["dog", "cat", "fox", "bear", "racoon", "face", "person"],
+            "telegram_targets": ["notify.telegram_bot_1_2", "notify.telegram_bot_1_3"],
+            "telegram_parse_mode": "html",
+            "cooldown_timestamp": "input_datetime.cooldown",
+            "local_url": "https://ha.example/",
+            "cooldown": {"hours": 0, "minutes": 1, "seconds": 0, "days": 0},
+            "extra_conditions": [{"condition": "state", "entity_id": "input_boolean.busy", "state": "off"}],
+        }
+        await self.run_event(inputs=saved)
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.telegram[0]["entity_id"], saved["telegram_targets"])
+
+    async def test_fox_and_bear_are_offered_labels(self):
+        options = BLUEPRINT["blueprint"]["input"]["labels"]["selector"]["select"]["options"]
+        self.assertTrue({"fox", "bear"} <= set(options))
+        await self.run_event(after=tracked(label="fox"), inputs={"labels": ["fox"]})
+        self.assertEqual(len(self.notifications), 1)
 
 
 if __name__ == "__main__":

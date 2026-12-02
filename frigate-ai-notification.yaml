@@ -2,8 +2,9 @@ blueprint:
   name: Frigate AI Notification
   author: sam2kb
   description: >
-    [1.2.1] Multi-camera notifications with optional Frigate AI descriptions or LLMVision summaries.
-    Filter by detection quality, zones and recognized faces, with optional silence and cooldown controls.
+    [1.2.1-tg1] Multi-camera notifications to the Companion app and/or Telegram, with optional Frigate AI
+    descriptions or LLMVision summaries. Filter by detection quality, zones, recognized faces and your own
+    conditions, with optional silence and cooldown controls.
   source_url: https://github.com/sam2kb/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
   domain: automation
   homeassistant:
@@ -31,7 +32,7 @@ blueprint:
       selector:
         select:
           multiple: true
-          options: [person, dog, cat, car, package, bicycle, face]
+          options: [person, dog, cat, fox, bear, car, package, bicycle, face]
           sort: false
           custom_value: true
 
@@ -75,13 +76,68 @@ blueprint:
           mode: dropdown
           options: [any, all]
 
+    extra_conditions:
+      name: Additional Conditions
+      description: >-
+        Optional. Extra conditions that must all pass before a Frigate event message is processed,
+        e.g. only notify when nobody is home (state of a person or group is not_home), or only when
+        an alarm helper is armed. Checked for every new/update/end message. Leave empty to always
+        notify. Notification actions, Telegram button presses and native Frigate descriptions for
+        events that already passed are handled regardless.
+      default: []
+      selector:
+        condition: {}
+
     notify_device:
       name: Mobile Devices
-      description: Select devices (Home Assistant Companion app) to receive the notification.
+      description: >-
+        Select devices (Home Assistant Companion app) to receive the notification.
+        Leave empty if you only want to notify the Telegram Chats selected below.
+      default: []
       selector:
         device:
           integration: mobile_app
           multiple: true
+
+    telegram_targets:
+      name: Telegram Chats
+      description: >-
+        Optional. Select one or more Telegram chats to notify. These are the notify entities
+        created by the Telegram bot integration (Settings → Devices & Services → Telegram bot),
+        one per authorized chat. Each alert is sent as a photo with a caption and inline buttons.
+        Leave empty to disable Telegram entirely.
+      default: []
+      selector:
+        entity:
+          filter:
+            domain: notify
+            integration: telegram_bot
+          multiple: true
+
+    telegram_options:
+      name: Telegram Options
+      icon: mdi:send
+      description: Fine-tune how Telegram messages are sent.
+      collapsed: true
+      input:
+        telegram_parse_mode:
+          name: Telegram Caption Format
+          description: >-
+            "plain_text" sends the caption exactly as-is. "html" renders the title in bold and
+            escapes the text for you, so characters like & < > in camera names or AI summaries
+            are safe. Telegram's markdown modes are deliberately not offered: MarkdownV2 reserves
+            16 characters including "." and rejects the entire message if any appear unescaped.
+          default: plain_text
+          selector:
+            select:
+              options: [plain_text, html]
+        telegram_silent:
+          name: Send Silently
+          description: >-
+            Deliver every Telegram message without a notification sound. Quiet updates (activity
+            window refreshes and AI summaries) are always sent silently.
+          default: false
+          selector: { boolean: {} }
 
     activity_and_silence:
       name: Camera activity and silence
@@ -477,6 +533,9 @@ trigger:
   - trigger: event
     event_type: mobile_app_notification_action
     id: mobile-action
+  - trigger: event
+    event_type: telegram_callback
+    id: telegram-action
 
 condition: []
 
@@ -498,6 +557,9 @@ action:
       require_not_false_positive: !input require_not_false_positive
       input_suppress_faces: !input suppress_known_faces
       raw_device: !input notify_device
+      input_telegram_targets: !input telegram_targets
+      input_telegram_parse_mode: !input telegram_parse_mode
+      input_telegram_silent: !input telegram_silent
       input_append: !input append
       input_expand: !input expand
       input_ios_live_view: !input ios_live_view
@@ -642,13 +704,15 @@ action:
           - choose:
               - conditions: "{{ silence_table_enabled and action_cam | length > 0 }}"
                 sequence:
-                  - variables:
+                  - &silence_until
+                    variables:
                       silence_until: "{{ (as_timestamp(now()) | int) + (silence_min | int) * 60 }}"
                   # Render the latest helper inside the native write action. Do not
                   # reuse the snapshot captured before this mobile branch started.
                   # input_text's state update is an HA event-loop callback, with no
                   # network I/O between this action's render and the native write.
-                  - service: input_text.set_value
+                  - &silence_write
+                    service: input_text.set_value
                     target:
                       entity_id: "{{ input_silence_table }}"
                     data:
@@ -662,7 +726,8 @@ action:
                         {% endfor %}
                         {% set candidate = dict(ns.keep, **{action_cam: silence_until | int}) | to_json %}
                         {{ candidate if candidate | length <= state_attr(input_silence_table, 'max') | int(100) else states(input_silence_table) }}
-                  - variables:
+                  - &silence_verify
+                    variables:
                       saved_raw: "{{ states(input_silence_table) | from_json({}) }}"
                       mute_saved: "{{ saved_raw is mapping and saved_raw.get(action_cam, 0) | int(0) >= silence_until | int }}"
                   - service: persistent_notification.create
@@ -684,6 +749,59 @@ action:
                     target:
                       entity_id: "{{ this.entity_id }}"
           - stop: Handled mobile action
+
+      # Telegram Silence buttons: callback data is fsil|<automation id>|<camera>|<minutes>.
+      # telegram_callback is a global bus event, so every automation from this blueprint
+      # receives every press; only the automation that sent the button acts on it. The
+      # pre-1.2.1-tg1 format fsil|<camera>|<minutes> is still accepted for own cameras.
+      - conditions: "{{ trigger.id == 'telegram-action' }}"
+        sequence:
+          - variables:
+              tg_cb_parts: "{{ (trigger.event.data.data | default('', true) | string).split('|') }}"
+              own_camera_keys: >-
+                {% set ns = namespace(keys=[]) %}
+                {% for ent in selected_cameras %}
+                  {% set slug = ent | replace('camera.', '') | lower | replace('-', '_') %}
+                  {% set ns.keys = ns.keys + [camera_map.get(ent, camera_map.get(slug, slug)) | string | lower | replace(' ', '_') | replace('-', '_')] %}
+                {% endfor %}
+                {{ ns.keys }}
+              action_cam: "{{ tg_cb_parts[-2] if tg_cb_parts | length in [3, 4] else '' }}"
+              silence_min: "{{ [1440, [0, tg_cb_parts[-1] | int(0)] | max] | min if tg_cb_parts | length in [3, 4] else 0 }}"
+              tg_cb_mine: >-
+                {{ tg_cb_parts[0] == 'fsil' and action_cam in own_camera_keys and
+                   (tg_cb_parts | length == 3 or tg_cb_parts[1] == (this.attributes.id | default('', true) | string)) }}
+          - condition: template
+            value_template: "{{ tg_cb_mine and silence_min | int > 0 and silence_table_enabled }}"
+          - *silence_until
+          - *silence_write
+          - *silence_verify
+          - service: telegram_bot.answer_callback_query
+            continue_on_error: true
+            data:
+              callback_query_id: "{{ trigger.event.data.id }}"
+              message: >-
+                {% set m = silence_min | int %}
+                {{ ('Silenced ' ~ action_cam ~ ' for ' ~ ((m ~ ' minutes') if m < 60 else ((m // 60) ~ ' hours')) ~ '.') if mute_saved else
+                   'Silence failed: the silence table is full.' }}
+          - stop: Handled Telegram callback
+
+  # Additional Conditions from the blueprint input. Button presses and native
+  # descriptions were handled above, so only Frigate event messages reach this point.
+  - if:
+      - condition: template
+        value_template: "{{ trigger.id == 'frigate-event' }}"
+      - condition: not
+        conditions:
+          - condition: and
+            conditions: !input extra_conditions
+    then:
+      - if: "{{ input_debug }}"
+        then:
+          - service: logbook.log
+            data:
+              name: Frigate Notification
+              message: "Additional conditions not met: skipped {{ event_type }} for camera={{ camera }} id={{ id }}."
+      - stop: Additional conditions not met
 
   - variables:
       gate_rejections: >-
@@ -787,6 +905,46 @@ action:
       notification_message: "{{ base_message ~ (' (Frigate label: ' ~ sub_label_text ~ ')' if sub_label_text else '') }}"
       notification_tag: "{{ this.entity_id ~ '::' ~ camera_key }}"
       timeout_secs: "{{ (input_notification_timeout | float * 3600) | int }}"
+      # Telegram. Home Assistant downloads the photo itself, so it may use a local or
+      # loopback address. Links are tapped by the user, so they need an absolute URL;
+      # https links become inline buttons, http links are appended to the caption.
+      telegram_list: "{{ input_telegram_targets if input_telegram_targets is sequence and input_telegram_targets is not string else [] }}"
+      tg_html: "{{ input_telegram_parse_mode == 'html' }}"
+      tg_photo_url: >-
+        {% set ns = namespace(base='') %}
+        {% for c in [input_local_url, input_base_url, 'http://127.0.0.1:8123'] %}
+          {% set u = c | default('', true) | string | trim %}
+          {% if not ns.base and (u.startswith('http://') or u.startswith('https://')) %}{% set ns.base = u %}{% endif %}
+        {% endfor %}
+        {{ ns.base | regex_replace('/+$', '') }}/api/frigate/notifications/{{ id }}/thumbnail.jpg
+      tg_link_base: "{{ effective_base_url if effective_base_url.startswith('http://') or effective_base_url.startswith('https://') else '' }}"
+      tg_links: >-
+        {% set ns = namespace(links=[]) %}
+        {% if tg_link_base %}
+          {% if event_after.get('has_clip', false) %}{% set ns.links = ns.links + [['View Clip', clip_url]] %}
+          {% elif event_after.get('has_snapshot', false) %}{% set ns.links = ns.links + [['View Snapshot', snapshot_url]] %}{% endif %}
+          {% set ns.links = ns.links + [['View Live', tg_link_base ~ live_deeplink]] %}
+        {% endif %}
+        {% if frigate_review_url.startswith('http://') or frigate_review_url.startswith('https://') %}{% set ns.links = ns.links + [['Open Frigate', frigate_review_url]] %}{% endif %}
+        {% set d = input_dashboard | trim %}
+        {% if d.startswith('http://') or d.startswith('https://') %}{% set ns.links = ns.links + [['View Summary', d]] %}
+        {% elif d and tg_link_base %}{% set ns.links = ns.links + [['View Summary', tg_link_base ~ '/' ~ (d | regex_replace('^/+', ''))]] %}{% endif %}
+        {{ ns.links }}
+      tg_keyboard: >-
+        {% set silence_row = [['Silence 30m', 30], ['3h', 180], ['12h', 720]] %}
+        {% set ns = namespace(buttons=[], silence=[]) %}
+        {% for b in tg_links if b[1].startswith('https://') %}{% set ns.buttons = ns.buttons + [b] %}{% endfor %}
+        {% if silence_table_enabled %}
+          {% for b in silence_row %}
+            {% set data = 'fsil|' ~ (this.attributes.id | default('', true) | string) ~ '|' ~ camera_key ~ '|' ~ b[1] %}
+            {% if data | length <= 64 %}{% set ns.silence = ns.silence + [[b[0], data]] %}{% endif %}
+          {% endfor %}
+        {% endif %}
+        {{ (ns.buttons | batch(2) | list) + ([ns.silence] if ns.silence else []) }}
+      tg_text_links: >-
+        {% set ns = namespace(lines=[]) %}
+        {% for b in tg_links if b[1].startswith('http://') %}{% set ns.lines = ns.lines + [b[0] ~ ': ' ~ b[1]] %}{% endfor %}
+        {{ ns.lines | join('\n') }}
 
   - choose:
       - conditions: "{{ input_debug }}"
@@ -974,6 +1132,31 @@ action:
                               data:
                                 name: Frigate Notification
                                 message: "Skipped notification device {{ repeat.item }}: its mobile app entry is missing or unloaded."
+                  - &send_telegram
+                    if: "{{ telegram_list | length > 0 }}"
+                    then:
+                      - variables:
+                          tg_caption: >-
+                            {% set title = notification_title | trim %}
+                            {% set message = notification_message | trim %}
+                            {% if tg_html %}
+                              {% set title = '<b>' ~ (title | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;')) ~ '</b>' %}
+                              {% set message = message | replace('&', '&amp;') | replace('<', '&lt;') | replace('>', '&gt;') %}
+                            {% endif %}
+                            {# Telegram photo captions hold 1024 characters; never cut inside an HTML entity. #}
+                            {% set limit = [100, 1000 - title | length - tg_text_links | length] | max %}
+                            {% if message | length > limit %}{% set message = (message[:limit - 1] | regex_replace('&[a-z]*$', '')) ~ '…' %}{% endif %}
+                            {{ ([title, message] + ([tg_text_links] if tg_text_links else [])) | join('\n') }}
+                      # A Telegram failure (e.g. a thumbnail that is not ready yet) must not abort the run.
+                      - service: telegram_bot.send_photo
+                        continue_on_error: true
+                        data:
+                          entity_id: "{{ telegram_list }}"
+                          url: "{{ tg_photo_url }}?t={{ as_timestamp(now()) | int }}"
+                          caption: "{{ tg_caption }}"
+                          parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
+                          disable_notification: "{{ input_telegram_silent or quiet_update }}"
+                          inline_keyboard: "{{ tg_keyboard }}"
                   - if: "{{ input_cooldown_datetime | length > 0 }}"
                     then:
                       - variables:
@@ -1151,6 +1334,7 @@ action:
       notification_message: "{{ response.get('response_text', base_message) }}"
       quiet_update: true
   - repeat: *send_notification
+  - *send_telegram
   - if: "{{ input_cooldown_datetime | length > 0 }}"
     then:
       - service: input_datetime.set_datetime

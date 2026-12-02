@@ -4,6 +4,16 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [1.2.1-tg1] - 2026-12-02
+Telegram fork: upstream 1.2.1 with the additions of the 0.4.x fork ported to the v1 architecture. Input names match 0.4.x, so saved automations keep their values.
+- Add `Telegram Chats` and `Telegram Options` (`Caption Format` plain_text/html, `Send Silently`). Each alert, meaningful update, END card and AI summary is also sent with `telegram_bot.send_photo`: the Frigate thumbnail with the title and message as the caption and inline buttons View Clip (padded MP4) or View Snapshot, View Live, Open Frigate and View Summary. https links become buttons, http links caption text; without an absolute base URL no links are sent. The photo is fetched by HA from Internal Base URL, External Base URL or `http://127.0.0.1:8123`. Quiet updates and AI summaries are sent with `disable_notification`. Long captions are trimmed to Telegram's limit. No Telegram call is made without selected chats.
+- Add Telegram `Silence 30m / 3h / 12h` buttons (shown with a per-camera silence helper). Callback data `fsil|<automation id>|<camera>|<minutes>` limits a press to the automation that sent it; the 0.4.x format `fsil|<camera>|<minutes>` is still accepted for own cameras. The write reuses upstream's merge, prune and capacity check and answers the callback query.
+- Add the optional `Additional Conditions` input (condition selector, default empty). It gates every Frigate event message; notification actions, Telegram callbacks and native descriptions bypass it. Debug mode logs skipped messages.
+- `Mobile Devices` is optional (default empty) for Telegram-only setups.
+- Offer `fox` and `bear` in the label suggestions.
+- Set `continue_on_error: true` on Telegram sends, so a Telegram failure does not stop cooldowns, mobile notifications or the AI summary.
+- Add 13 regression tests for Telegram delivery, URLs, escaping, silence callbacks, failure handling and Additional Conditions (113 in total).
+
 - Correct the README guidance for the Android clip playback error. Absolute media links only leave the app when their host differs from the server URL configured in the Companion app. Add the app fix status and the step that removes the workaround once it ships.
 
 ## [1.2.1] - 2026-10-20
