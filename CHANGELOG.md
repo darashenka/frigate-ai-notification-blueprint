@@ -4,6 +4,11 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [1.2.1-tg3] - 2026-12-02
+- Add `Send the clip as video` (Telegram Options, needs the message helper). When an event ends with a recording, its Telegram message is edited to the MP4 clip, which plays inside Telegram. Caption and buttons are updated first; the upload waits Clip context + 15 s for the recording. AI summaries edit only the caption (`edit_caption`), so the video is kept. Also applies when an event's first message is its END.
+- Add `Longest clip sent as video` (event length plus context on both sides, default 40 s) to stay under Telegram's 50 MB bot limit; measured Frigate clips were about 1 MB per second.
+- Add 4 regression tests (127 in total).
+
 ## [1.2.1-tg2] - 2026-12-02
 - Telegram no longer sends a separate message for every stage. Each event, or camera activity window, gets one message; with the new optional `Telegram message helper` (Text helper, max 255, one per automation) clip-ready, END and AI summary stages edit that message with `telegram_bot.edit_message_media` (photo, caption and buttons). Without the helper only the first alert and the AI summary are sent. Previously a short event could produce two almost identical messages, because END arrived while the first alert was still uploading.
 - The helper stores `{camera: [event marker, message id per chat]}`. The marker is written before the upload, so a stage arriving during it is skipped; without activity timers a stage only edits its own event's message; the latest value is merged on write and other cameras are dropped if the helper would overflow.

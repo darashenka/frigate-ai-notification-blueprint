@@ -2,7 +2,7 @@ blueprint:
   name: Frigate AI Notification
   author: sam2kb
   description: >
-    [1.2.1-tg2] Multi-camera notifications to the Companion app and/or Telegram, with optional Frigate AI
+    [1.2.1-tg3] Multi-camera notifications to the Companion app and/or Telegram, with optional Frigate AI
     descriptions or LLMVision summaries. Filter by detection quality, zones, recognized faces and your own
     conditions, with optional silence and cooldown controls.
   source_url: https://github.com/darashenka/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
@@ -150,6 +150,24 @@ blueprint:
             entity:
               domain: [input_text]
               multiple: false
+        telegram_video:
+          name: Send the clip as video
+          description: >-
+            Needs the Telegram message helper. When an event ends with a recording, its message
+            switches from the photo to the MP4 clip, which plays inside Telegram. The upload
+            waits Clip context + 15 seconds for the recording to finish. Telegram accepts at
+            most 50 MB from bots; if the upload fails, the message keeps its photo.
+          default: false
+          selector: { boolean: {} }
+        telegram_video_max_seconds:
+          name: Longest clip sent as video
+          description: >-
+            Event length plus Clip context before and after. Longer clips keep the photo and the
+            View Clip button. Typical Frigate recordings are about 0.5-1.5 MB per second, so the
+            default of 40 seconds stays below Telegram's 50 MB limit; lower it for high-bitrate cameras.
+          default: 40
+          selector:
+            number: { min: 5, max: 300, step: 5, unit_of_measurement: seconds, mode: box }
 
     activity_and_silence:
       name: Camera activity and silence
@@ -573,6 +591,8 @@ action:
       input_telegram_parse_mode: !input telegram_parse_mode
       input_telegram_silent: !input telegram_silent
       input_telegram_message_helper: !input telegram_message_helper
+      input_telegram_video: !input telegram_video
+      input_telegram_video_max_seconds: !input telegram_video_max_seconds
       input_append: !input append
       input_expand: !input expand
       input_ios_live_view: !input ios_live_view
@@ -923,13 +943,15 @@ action:
       # https links become inline buttons, http links are appended to the caption.
       telegram_list: "{{ input_telegram_targets if input_telegram_targets is sequence and input_telegram_targets is not string else [] }}"
       tg_html: "{{ input_telegram_parse_mode == 'html' }}"
-      tg_photo_url: >-
+      tg_fetch_base: >-
         {% set ns = namespace(base='') %}
         {% for c in [input_local_url, input_base_url, 'http://127.0.0.1:8123'] %}
           {% set u = c | default('', true) | string | trim %}
           {% if not ns.base and (u.startswith('http://') or u.startswith('https://')) %}{% set ns.base = u %}{% endif %}
         {% endfor %}
-        {{ ns.base | regex_replace('/+$', '') }}/api/frigate/notifications/{{ id }}/thumbnail.jpg
+        {{ ns.base | regex_replace('/+$', '') }}
+      tg_photo_url: "{{ tg_fetch_base }}/api/frigate/notifications/{{ id }}/thumbnail.jpg"
+      tg_video_url: "{{ tg_fetch_base }}/api/frigate/notifications/{{ id }}/{{ camera }}/clip.mp4?padding={{ clip_padding }}"
       tg_link_base: "{{ effective_base_url if effective_base_url.startswith('http://') or effective_base_url.startswith('https://') else '' }}"
       tg_links: >-
         {% set ns = namespace(links=[]) %}
@@ -1180,6 +1202,20 @@ action:
                             {{ e[1:] if e | length > 1 and (activity_enabled or e[0] == tg_marker) else [] }}
                           tg_action: >-
                             {% if tg_new %}send{% elif tg_edit_ids | map('int', 0) | select('gt', 0) | list | length > 0 %}edit{% elif tg_summary %}send{% else %}skip{% endif %}
+                          tg_edit_targets: >-
+                            {% set ns = namespace(items=[]) %}
+                            {% for i in range([telegram_list | length, tg_edit_ids | length] | min) %}
+                              {% if tg_edit_ids[i] | int(0) > 0 %}{% set ns.items = ns.items + [dict(entity=telegram_list[i], message_id=tg_edit_ids[i] | int)] %}{% endif %}
+                            {% endfor %}
+                            {{ ns.items }}
+                          tg_event_seconds: >-
+                            {% set s, e = event_after.get('start_time'), event_after.get('end_time') %}
+                            {{ (e - s) if s is number and e is number else 0 }}
+                          tg_video: >-
+                            {{ input_telegram_video and tg_store_enabled and not tg_summary and event_type == 'end'
+                               and event_after.get('has_clip', false)
+                               and tg_event_seconds | float(0) + 2 * clip_padding | int <= input_telegram_video_max_seconds | float(40) }}
+                          tg_video_targets: []
                       - if: "{{ tg_action == 'send' }}"
                         then:
                           - if: "{{ tg_new and tg_store_enabled }}"
@@ -1222,24 +1258,66 @@ action:
                                     {% endfor %}
                                     {{ [tg_marker] + ns.ids }}
                               - *tg_store_write
+                              - variables:
+                                  # A short event can start with END: switch its new message to the video too.
+                                  tg_video_targets: >-
+                                    {% set ns = namespace(items=[]) %}
+                                    {% if tg_video and tg_sent is defined and tg_sent is mapping %}
+                                      {% for c in tg_sent.get('chats', []) if c is mapping and c.get('entity_id') and c.get('message_id') %}
+                                        {% set ns.items = ns.items + [dict(entity=c.entity_id, message_id=c.message_id | int)] %}
+                                      {% endfor %}
+                                    {% endif %}
+                                    {{ ns.items }}
                       - if: "{{ tg_action == 'edit' }}"
                         then:
+                          # AI summaries and the video stage change only caption and buttons here,
+                          # so a video already in the message is kept.
+                          - if: "{{ tg_summary or tg_video }}"
+                            then:
+                              - repeat:
+                                  for_each: "{{ tg_edit_targets }}"
+                                  sequence:
+                                    # Fails harmlessly when the message was deleted or is unchanged.
+                                    - service: telegram_bot.edit_caption
+                                      continue_on_error: true
+                                      data:
+                                        entity_id: "{{ repeat.item.entity }}"
+                                        message_id: "{{ repeat.item.message_id }}"
+                                        caption: "{{ tg_caption }}"
+                                        parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
+                                        inline_keyboard: "{{ tg_keyboard }}"
+                            else:
+                              - repeat:
+                                  for_each: "{{ tg_edit_targets }}"
+                                  sequence:
+                                    - service: telegram_bot.edit_message_media
+                                      continue_on_error: true
+                                      data:
+                                        entity_id: "{{ repeat.item.entity }}"
+                                        message_id: "{{ repeat.item.message_id }}"
+                                        media_type: photo
+                                        url: "{{ tg_photo_url }}?t={{ as_timestamp(now()) | int }}"
+                                        caption: "{{ tg_caption }}"
+                                        parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
+                                        inline_keyboard: "{{ tg_keyboard }}"
+                          - variables:
+                              tg_video_targets: "{{ tg_edit_targets if tg_video else [] }}"
+                      # Replace the photo with the clip once the recording (with its context) is written.
+                      - if: "{{ tg_video_targets | length > 0 }}"
+                        then:
+                          - delay:
+                              seconds: "{{ [clip_padding | int + 15, 75] | min }}"
                           - repeat:
-                              for_each: >-
-                                {% set ns = namespace(items=[]) %}
-                                {% for i in range([telegram_list | length, tg_edit_ids | length] | min) %}
-                                  {% if tg_edit_ids[i] | int(0) > 0 %}{% set ns.items = ns.items + [dict(entity=telegram_list[i], message_id=tg_edit_ids[i] | int)] %}{% endif %}
-                                {% endfor %}
-                                {{ ns.items }}
+                              for_each: "{{ tg_video_targets }}"
                               sequence:
-                                # Fails harmlessly when the message was deleted or is unchanged.
+                                # Over 50 MB or not ready: the message keeps its photo and new caption.
                                 - service: telegram_bot.edit_message_media
                                   continue_on_error: true
                                   data:
                                     entity_id: "{{ repeat.item.entity }}"
                                     message_id: "{{ repeat.item.message_id }}"
-                                    media_type: photo
-                                    url: "{{ tg_photo_url }}?t={{ as_timestamp(now()) | int }}"
+                                    media_type: video
+                                    url: "{{ tg_video_url }}"
                                     caption: "{{ tg_caption }}"
                                     parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
                                     inline_keyboard: "{{ tg_keyboard }}"

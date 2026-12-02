@@ -4,7 +4,7 @@
 
 **Frigate AI Notification** sends multi-camera alerts from **Frigate** to the Companion app and/or **Telegram**, with optional descriptions from **Frigate GenAI** or **LLMVision**. Detection, zone and face filters and your own conditions control which events produce notifications.
 
-> This is the Telegram fork (`1.2.1-tg2`) of [sam2kb/frigate-ai-notification-blueprint](https://github.com/sam2kb/frigate-ai-notification-blueprint): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
+> This is the Telegram fork (`1.2.1-tg3`) of [sam2kb/frigate-ai-notification-blueprint](https://github.com/sam2kb/frigate-ai-notification-blueprint): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
 
 ---
 
@@ -222,6 +222,21 @@ AI summary still go out.
 With activity timers, set **Global cooldown** to 0: the timers already group alerts per camera, and a
 nonzero cooldown also blocks the clip-ready and END edits that arrive within it.
 
+### 🎬 Clip as video
+
+With **Send the clip as video** (needs the message helper), the message switches from the photo to the
+event's MP4 clip when the event ends, so it plays inside Telegram without a browser. The caption and
+buttons are updated first; the clip is uploaded after Clip context + 15 seconds, once the recording is
+written. AI summaries then change only the caption, so the video stays. A short event whose first
+message is its END gets the video in that message as well.
+
+Telegram accepts at most 50 MB from bots, and Home Assistant downloads the whole clip first. Frigate
+recordings are often 0.5-1.5 MB per second (a 5 s event with 10 s context was 25 MB on a 1 MB/s camera),
+so **Longest clip sent as video** (event length plus context on both sides, default 40 s) keeps larger
+clips as a photo with the View Clip button. If an upload still fails, the message keeps its photo and the
+updated caption. Telegram link buttons can only open `http(s)` addresses, so there is no way to open the
+clip in the Companion app from Telegram; the inline video avoids the browser instead.
+
 ### 🔕 The Silence buttons
 
 Tapping **Silence 30m / 3h / 12h** mutes *that camera* for the chosen duration, writing to the same
@@ -243,6 +258,7 @@ Under **Telegram Options**:
 - **Send Silently** - delivers every Telegram message without a sound. Useful when Telegram is a
   secondary/log channel and your phone already alerts via the Companion app.
 - **Telegram message helper** - see above; one Text helper (maximum length 255) per automation.
+- **Send the clip as video** / **Longest clip sent as video** - see [Clip as video](#-clip-as-video).
 
 > **Telegram's markdown modes are deliberately not offered.** MarkdownV2 reserves 16 characters -
 > including `.` - and rejects the *entire message* if any appear unescaped, so an ordinary sentence like

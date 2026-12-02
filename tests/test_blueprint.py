@@ -189,7 +189,10 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
             return {"chats": chats} if call.return_response else None
 
         async def edit_media(call):
-            self.telegram_edits.append(dict(call.data))
+            self.telegram_edits.append(dict(call.data) | {"service": "edit_message_media"})
+
+        async def edit_caption(call):
+            self.telegram_edits.append(dict(call.data) | {"service": "edit_caption"})
 
         async def answer_callback(call):
             self.telegram_answers.append(dict(call.data))
@@ -219,6 +222,7 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("logbook", "log", log)
         self.hass.services.async_register("telegram_bot", "send_photo", send_photo, supports_response=SupportsResponse.OPTIONAL)
         self.hass.services.async_register("telegram_bot", "edit_message_media", edit_media)
+        self.hass.services.async_register("telegram_bot", "edit_caption", edit_caption)
         self.hass.services.async_register("telegram_bot", "answer_callback_query", answer_callback)
         self.hass.services.async_register("persistent_notification", "create", log)
         self.hass.services.async_register("test", "advance_time", advance)
@@ -1424,6 +1428,7 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(e["entity_id"], e["message_id"]) for e in self.telegram_edits],
                          [("notify.telegram_bot_1_2", 101), ("notify.telegram_bot_1_3", 102)] * 2)
         edit = self.telegram_edits[-1]
+        self.assertEqual(edit["service"], "edit_message_media")
         self.assertEqual(edit["media_type"], "photo")
         self.assertEqual(edit["parse_mode"], "plain_text")
         self.assertEqual(edit["inline_keyboard"][0][0][0], "View Clip")
@@ -1471,6 +1476,8 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.telegram_edits), 2)
         self.assertTrue(self.telegram_edits[0]["caption"].startswith("<b>Delivery</b>\nA person leaves a parcel."))
         self.assertEqual(self.telegram_edits[0]["parse_mode"], "html")
+        # The summary only changes the caption, so a photo or video in the message is kept.
+        self.assertEqual({e["service"] for e in self.telegram_edits}, {"edit_caption"})
 
     async def test_telegram_store_keeps_other_cameras_within_capacity(self):
         await self.set_text("input_text.tg_messages", '{"back_yard":["x",1,2]}')
@@ -1487,6 +1494,44 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.fail_telegram = False
         await self.run_event("end", before=tracked(), inputs=self.two_chats())
         self.assertEqual(len(self.telegram), 1)
+        self.assertEqual(self.telegram_edits, [])
+
+    # --- Telegram clip as video (1.2.1-tg3) ---
+
+    async def test_telegram_end_switches_the_message_to_the_clip_video(self):
+        # HA downloads the clip from the internal URL; buttons use the external one.
+        inputs = self.activity_inputs(**self.two_chats(telegram_video=True, local_url="http://ha.lan:8123", base_url="https://ha.example"))
+        first = tracked(has_clip=False, has_snapshot=True, start_time=1800000000.0)
+        await self.run_event(after=first, inputs=inputs)
+        started = self.clock
+        final = first | {"has_clip": True, "end_time": 1800000015.0}  # 15 s + 2 x 10 s context <= 40 s
+        await self.run_event("end", before=first, after=final, inputs=inputs)
+        self.assertEqual(len(self.telegram), 1)
+        captions = [e for e in self.telegram_edits if e["service"] == "edit_caption"]
+        videos = [e for e in self.telegram_edits if e.get("media_type") == "video"]
+        self.assertEqual([e["message_id"] for e in captions], [101, 102])
+        self.assertEqual([e["message_id"] for e in videos], [101, 102])
+        self.assertEqual(self.telegram_edits.index(videos[0]), 2)  # caption first, video after the wait
+        self.assertEqual(videos[0]["url"], f"http://ha.lan:8123/api/frigate/notifications/{first['id']}/front_door/clip.mp4?padding=10")
+        self.assertEqual(videos[0]["inline_keyboard"][0][0][0], "View Clip")
+        self.assertGreaterEqual((self.clock - started).total_seconds(), 25)
+
+    async def test_telegram_short_event_ending_first_gets_its_video(self):
+        await self.run_event("end", after=tracked(start_time=1800000000.0, end_time=1800000002.0), inputs=self.two_chats(telegram_video=True))
+        self.assertEqual(len(self.telegram), 1)
+        self.assertEqual([(e["media_type"], e["message_id"]) for e in self.telegram_edits], [("video", 101), ("video", 102)])
+
+    async def test_telegram_video_is_skipped_for_long_events_and_without_clip(self):
+        inputs = self.two_chats(telegram_video=True)
+        await self.set_text("input_text.tg_messages", '{"front_door":["front",5,6]}')
+        # 25 s event + 2 x 10 s context = 45 s > the 40 s default (clips are about 1 MB/s).
+        await self.run_event("end", before=tracked(), after=tracked(start_time=1800000000.0, end_time=1800000025.0), inputs=inputs)
+        await self.run_event("end", before=tracked(), after=tracked(has_clip=False, has_snapshot=True), inputs=inputs)
+        self.assertEqual({e.get("media_type") for e in self.telegram_edits}, {"photo"})
+
+    async def test_telegram_video_needs_the_option_and_the_message_helper(self):
+        await self.run_event("end", after=tracked(), inputs=self.two_chats())
+        await self.run_event("end", after=tracked(), inputs=self.telegram_inputs(telegram_video=True))
         self.assertEqual(self.telegram_edits, [])
 
 
