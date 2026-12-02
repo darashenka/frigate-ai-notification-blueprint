@@ -4,7 +4,7 @@
 
 **Frigate AI Notification** sends multi-camera alerts from **Frigate** to the Companion app and/or **Telegram**, with optional descriptions from **Frigate GenAI** or **LLMVision**. Detection, zone and face filters and your own conditions control which events produce notifications.
 
-> This is the Telegram fork (`1.2.1-tg1`) of [sam2kb/frigate-ai-notification-blueprint](https://github.com/sam2kb/frigate-ai-notification-blueprint): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
+> This is the Telegram fork (`1.2.1-tg2`) of [sam2kb/frigate-ai-notification-blueprint](https://github.com/sam2kb/frigate-ai-notification-blueprint): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
 
 ---
 
@@ -30,7 +30,9 @@ values. Read **Upgrading from 0.3.x** below as well - all of upstream's v1 chang
 - The **Home Assistant** button is replaced by **View Live** (camera more-info dialog) and, when a
   dashboard is set, **View Summary**. **Open Frigate** now opens the **Frigate Instance URL** itself.
 - Silence buttons carry the automation id, so with several automations only the sender reacts.
-- Quiet updates and AI summaries arrive without a sound.
+- One message per event or activity window: with a **Telegram message helper**, clip-ready, END and AI
+  summary stages edit it; without one, only the first alert and the AI summary are sent. 0.4.x sent every
+  stage as a separate message.
 - Additional Conditions are checked for every MQTT message, not only for the first one of an event.
 - The short automatic per-camera mute after each alert is gone (upstream v1); use camera activity
   timers for one alert per activity window.
@@ -181,9 +183,14 @@ Android supports three action buttons: View Clip, View Live, and Silence. If a s
 
 Set up the [Telegram bot integration](https://www.home-assistant.io/integrations/telegram_bot/) through
 the UI first. It creates one **notify entity per authorized chat**, named like
-`notify.telegram_bot_<bot_id>_<chat_id>`. Pick one or more of those in **Telegram Chats** and they receive
-the same alerts as your mobile devices: the first alert, meaningful updates (clip ready, newly eligible
-detection), END and the AI summary. Camera activity timers reduce this to one alert per activity window.
+`notify.telegram_bot_<bot_id>_<chat_id>`. Pick one or more of those in **Telegram Chats**.
+
+Each event (or camera activity window, when activity timers are set) produces **one Telegram message**.
+With a **Telegram message helper** (recommended), later stages - clip ready, END and the AI summary -
+**edit that message** (photo, caption and buttons) instead of sending new ones, the way the phone's
+camera card is replaced. Create a Text helper with maximum length 255 for each automation and select it
+under **Telegram Options**; it stores `{camera: [event marker, message id per chat]}`. Without the helper,
+Telegram gets only the first alert and the AI summary (as a separate silent message).
 
 Leave **Mobile Devices** empty if you want Telegram to be the *only* destination. With no chat selected,
 the blueprint makes no Telegram calls at all.
@@ -204,11 +211,16 @@ title and message as the caption, plus an inline keyboard:
   Dashboard** is set.
 - The **Silence** row appears when a **Per-camera silence helper** is set.
 
-Telegram has no notification tags, so an update arrives as a new message instead of replacing the card.
-Quiet updates (activity-window refreshes, AI summaries) are sent with `disable_notification`, so only the
-first alert of a window makes a sound. Long AI summaries are trimmed to fit Telegram's 1024-character
-caption limit. A failed Telegram call (for example a thumbnail that is not ready yet) is logged and does
-not stop the run, so cooldowns, the mobile notifications and the AI summary still go out.
+Edits never make a sound; only the first alert does (unless **Send Silently** is on). A stage that arrives
+while the first alert is still uploading is skipped rather than sent twice: the event marker is stored
+before the upload and the message IDs after it. Without activity timers, a stage only edits the message of
+its own event. If the message was deleted or the IDs are missing, the edit is skipped. Long AI summaries are
+trimmed to fit Telegram's 1024-character caption limit. A failed Telegram call (for example a thumbnail
+that is not ready yet) is logged and does not stop the run, so cooldowns, the mobile notifications and the
+AI summary still go out.
+
+With activity timers, set **Global cooldown** to 0: the timers already group alerts per camera, and a
+nonzero cooldown also blocks the clip-ready and END edits that arrive within it.
 
 ### 🔕 The Silence buttons
 
@@ -230,6 +242,7 @@ Under **Telegram Options**:
   and escapes `& < >` for you, so camera names and AI summaries are safe either way.
 - **Send Silently** - delivers every Telegram message without a sound. Useful when Telegram is a
   secondary/log channel and your phone already alerts via the Companion app.
+- **Telegram message helper** - see above; one Text helper (maximum length 255) per automation.
 
 > **Telegram's markdown modes are deliberately not offered.** MarkdownV2 reserves 16 characters -
 > including `.` - and rejects the *entire message* if any appear unescaped, so an ordinary sentence like

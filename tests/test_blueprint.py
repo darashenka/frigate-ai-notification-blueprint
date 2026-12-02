@@ -146,7 +146,7 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.entity_clock_patch = patch("homeassistant.helpers.entity.timer", side_effect=lambda: self.clock.timestamp())
         self.entity_clock_patch.start()
         for domain, config in {
-            "input_text": {"silence": {"max": 255, "initial": "{}"}, "small_silence": {"max": 30, "initial": "{}"}, "ai_log": {"max": 255, "initial": ""}, "small_log": {"max": 40, "initial": ""}},
+            "input_text": {"silence": {"max": 255, "initial": "{}"}, "small_silence": {"max": 30, "initial": "{}"}, "tg_messages": {"max": 255, "initial": "{}"}, "small_tg": {"max": 40, "initial": "{}"}, "ai_log": {"max": 255, "initial": ""}, "small_log": {"max": 40, "initial": ""}},
             "timer": {"front_activity": {"duration": "00:02:00", "restore": True}, "back_activity": {"duration": "00:02:00", "restore": True}},
             "input_boolean": {"busy": {"initial": False}},
             "input_datetime": {"cooldown": {"has_date": True, "has_time": True}},
@@ -161,6 +161,8 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.fail_other_phone = True
         self.telegram = []
         self.telegram_answers = []
+        self.telegram_edits = []
+        self.telegram_message_id = 100
         self.fail_telegram = False
         self.delay_hook = None
         self.ai_hook = None
@@ -180,6 +182,14 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
             self.telegram.append(dict(call.data))
             if self.fail_telegram:
                 raise HomeAssistantError("Telegram photo URL returned 404")
+            chats = []
+            for index, entity in enumerate(call.data["entity_id"]):
+                self.telegram_message_id += 1
+                chats.append({"chat_id": 1000 + index, "message_id": self.telegram_message_id, "entity_id": entity})
+            return {"chats": chats} if call.return_response else None
+
+        async def edit_media(call):
+            self.telegram_edits.append(dict(call.data))
 
         async def answer_callback(call):
             self.telegram_answers.append(dict(call.data))
@@ -207,7 +217,8 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.hass.services.async_register("notify", "mobile_app_phone", notify)
         self.hass.services.async_register("notify", "mobile_app_other_phone", fail_notify)
         self.hass.services.async_register("logbook", "log", log)
-        self.hass.services.async_register("telegram_bot", "send_photo", send_photo)
+        self.hass.services.async_register("telegram_bot", "send_photo", send_photo, supports_response=SupportsResponse.OPTIONAL)
+        self.hass.services.async_register("telegram_bot", "edit_message_media", edit_media)
         self.hass.services.async_register("telegram_bot", "answer_callback_query", answer_callback)
         self.hass.services.async_register("persistent_notification", "create", log)
         self.hass.services.async_register("test", "advance_time", advance)
@@ -1387,6 +1398,96 @@ class BlueprintTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"fox", "bear"} <= set(options))
         await self.run_event(after=tracked(label="fox"), inputs={"labels": ["fox"]})
         self.assertEqual(len(self.notifications), 1)
+
+    # --- Telegram message editing (1.2.1-tg2) ---
+
+    def tg_store(self, helper="input_text.tg_messages"):
+        return json.loads(self.hass.states.get(helper).state)
+
+    async def set_text(self, entity, value):
+        await self.hass.services.async_call("input_text", "set_value", {"entity_id": entity, "value": value}, blocking=True)
+
+    def two_chats(self, **changes):
+        return self.telegram_inputs(**({"telegram_targets": ["notify.telegram_bot_1_2", "notify.telegram_bot_1_3"],
+                                       "telegram_message_helper": "input_text.tg_messages"} | changes))
+
+    async def test_telegram_follow_ups_edit_the_alert_instead_of_duplicating_it(self):
+        inputs = self.activity_inputs(**self.two_chats())
+        first = tracked(has_clip=False, has_snapshot=True)
+        await self.run_event(after=first, inputs=inputs)
+        self.assertEqual(len(self.telegram), 1)
+        self.assertEqual(self.tg_store(), {"front_door": ["front", 101, 102]})
+        await self.run_event("update", before=first, after=first | {"has_clip": True}, inputs=inputs)
+        await self.run_event("end", before=first | {"has_clip": True}, after=first | {"has_clip": True}, inputs=inputs)
+        self.assertEqual(len(self.telegram), 1)
+        self.assertEqual(len(self.notifications), 3)
+        self.assertEqual([(e["entity_id"], e["message_id"]) for e in self.telegram_edits],
+                         [("notify.telegram_bot_1_2", 101), ("notify.telegram_bot_1_3", 102)] * 2)
+        edit = self.telegram_edits[-1]
+        self.assertEqual(edit["media_type"], "photo")
+        self.assertEqual(edit["parse_mode"], "plain_text")
+        self.assertEqual(edit["inline_keyboard"][0][0][0], "View Clip")
+        self.assertTrue(edit["url"].startswith("https://ha.example/api/frigate/notifications/"))
+
+    async def test_telegram_new_activity_window_sends_a_new_message(self):
+        inputs = self.activity_inputs(**self.two_chats())
+        await self.run_event(inputs=inputs)
+        await self.hass.services.async_call("timer", "cancel", {"entity_id": "timer.front_activity"}, blocking=True)
+        self.clock += timedelta(minutes=5)
+        await self.run_event(after=tracked(id="1800000300.1-again"), inputs=inputs)
+        self.assertEqual(len(self.telegram), 2)
+        self.assertEqual(self.tg_store(), {"front_door": ["again", 103, 104]})
+
+    async def test_telegram_without_message_helper_sends_only_the_alert(self):
+        inputs = self.telegram_inputs()
+        first = tracked(has_clip=False, has_snapshot=True)
+        await self.run_event(after=first, inputs=inputs)
+        await self.run_event("update", before=first, after=first | {"has_clip": True}, inputs=inputs)
+        await self.run_event("end", before=first | {"has_clip": True}, after=first | {"has_clip": True}, inputs=inputs)
+        self.assertEqual(len(self.notifications), 3)
+        self.assertEqual(len(self.telegram), 1)
+        self.assertEqual(self.telegram_edits, [])
+
+    async def test_telegram_stage_during_the_alert_upload_is_skipped(self):
+        # The alert's run wrote its marker but has not stored message IDs yet.
+        await self.set_text("input_text.tg_messages", '{"front_door":["front"]}')
+        await self.run_event("end", before=tracked(), inputs=self.two_chats())
+        self.assertEqual(len(self.notifications), 1)
+        self.assertEqual(self.telegram, [])
+        self.assertEqual(self.telegram_edits, [])
+
+    async def test_telegram_edit_needs_the_same_event_without_activity_timers(self):
+        await self.set_text("input_text.tg_messages", '{"front_door":["other",5,6]}')
+        await self.run_event("end", before=tracked(), inputs=self.two_chats())
+        self.assertEqual(self.telegram, [])
+        self.assertEqual(self.telegram_edits, [])
+        await self.set_text("input_text.tg_messages", '{"front_door":["front",5,6]}')
+        await self.run_event("end", before=tracked(), inputs=self.two_chats())
+        self.assertEqual([e["message_id"] for e in self.telegram_edits], [5, 6])
+
+    async def test_telegram_ai_summary_edits_the_alert(self):
+        await self.run_event("end", inputs=self.two_chats(provider="test", telegram_parse_mode="html"))
+        self.assertEqual(len(self.telegram), 1)
+        self.assertEqual(len(self.telegram_edits), 2)
+        self.assertTrue(self.telegram_edits[0]["caption"].startswith("<b>Delivery</b>\nA person leaves a parcel."))
+        self.assertEqual(self.telegram_edits[0]["parse_mode"], "html")
+
+    async def test_telegram_store_keeps_other_cameras_within_capacity(self):
+        await self.set_text("input_text.tg_messages", '{"back_yard":["x",1,2]}')
+        await self.run_event(inputs=self.two_chats())
+        self.assertEqual(self.tg_store(), {"back_yard": ["x", 1, 2], "front_door": ["front", 101, 102]})
+        await self.set_text("input_text.small_tg", '{"back_yard":["x",1,2]}')
+        await self.run_event(inputs=self.two_chats(telegram_message_helper="input_text.small_tg"))
+        self.assertEqual(self.tg_store("input_text.small_tg"), {"front_door": ["front", 103, 104]})
+
+    async def test_telegram_failed_alert_leaves_no_ids_to_edit(self):
+        self.fail_telegram = True
+        await self.run_event(inputs=self.two_chats())
+        self.assertEqual(self.tg_store(), {"front_door": ["front", 0, 0]})
+        self.fail_telegram = False
+        await self.run_event("end", before=tracked(), inputs=self.two_chats())
+        self.assertEqual(len(self.telegram), 1)
+        self.assertEqual(self.telegram_edits, [])
 
 
 if __name__ == "__main__":

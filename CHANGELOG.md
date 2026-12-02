@@ -4,6 +4,11 @@ All notable changes to this project will be documented here.
 
 ## [Unreleased]
 
+## [1.2.1-tg2] - 2026-12-02
+- Telegram no longer sends a separate message for every stage. Each event, or camera activity window, gets one message; with the new optional `Telegram message helper` (Text helper, max 255, one per automation) clip-ready, END and AI summary stages edit that message with `telegram_bot.edit_message_media` (photo, caption and buttons). Without the helper only the first alert and the AI summary are sent. Previously a short event could produce two almost identical messages, because END arrived while the first alert was still uploading.
+- The helper stores `{camera: [event marker, message id per chat]}`. The marker is written before the upload, so a stage arriving during it is skipped; without activity timers a stage only edits its own event's message; the latest value is merged on write and other cameras are dropped if the helper would overflow.
+- Add 8 regression tests (123 in total).
+
 ## [1.2.1-tg1] - 2026-12-02
 Telegram fork: upstream 1.2.1 with the additions of the 0.4.x fork ported to the v1 architecture. Input names match 0.4.x, so saved automations keep their values.
 - Add `Telegram Chats` and `Telegram Options` (`Caption Format` plain_text/html, `Send Silently`). Each alert, meaningful update, END card and AI summary is also sent with `telegram_bot.send_photo`: the Frigate thumbnail with the title and message as the caption and inline buttons View Clip (padded MP4) or View Snapshot, View Live, Open Frigate and View Summary. https links become buttons, http links caption text; without an absolute base URL no links are sent. The photo is fetched by HA from Internal Base URL, External Base URL or `http://127.0.0.1:8123`. Quiet updates and AI summaries are sent with `disable_notification`. Long captions are trimmed to Telegram's limit. No Telegram call is made without selected chats.

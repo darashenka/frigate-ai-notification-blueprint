@@ -2,7 +2,7 @@ blueprint:
   name: Frigate AI Notification
   author: sam2kb
   description: >
-    [1.2.1-tg1] Multi-camera notifications to the Companion app and/or Telegram, with optional Frigate AI
+    [1.2.1-tg2] Multi-camera notifications to the Companion app and/or Telegram, with optional Frigate AI
     descriptions or LLMVision summaries. Filter by detection quality, zones, recognized faces and your own
     conditions, with optional silence and cooldown controls.
   source_url: https://github.com/darashenka/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
@@ -134,10 +134,22 @@ blueprint:
         telegram_silent:
           name: Send Silently
           description: >-
-            Deliver every Telegram message without a notification sound. Quiet updates (activity
-            window refreshes and AI summaries) are always sent silently.
+            Deliver every Telegram message without a notification sound.
           default: false
           selector: { boolean: {} }
+        telegram_message_helper:
+          name: Telegram message helper (recommended)
+          description: >-
+            Select or create a Text helper with maximum length 255, exclusive to this automation.
+            It stores the last Telegram message per camera, so clip-ready updates, END and AI
+            summaries edit that message (photo, caption and buttons) instead of sending new ones,
+            like the camera card on a phone. Without it, only the first alert of an event or
+            activity window and AI summaries are sent to Telegram.
+          default: ""
+          selector:
+            entity:
+              domain: [input_text]
+              multiple: false
 
     activity_and_silence:
       name: Camera activity and silence
@@ -560,6 +572,7 @@ action:
       input_telegram_targets: !input telegram_targets
       input_telegram_parse_mode: !input telegram_parse_mode
       input_telegram_silent: !input telegram_silent
+      input_telegram_message_helper: !input telegram_message_helper
       input_append: !input append
       input_expand: !input expand
       input_ios_live_view: !input ios_live_view
@@ -1135,6 +1148,12 @@ action:
                   - &send_telegram
                     if: "{{ telegram_list | length > 0 }}"
                     then:
+                      # Telegram has no notification tags. The first alert of an event (or of a
+                      # camera activity window) is a new message; later stages edit that message,
+                      # like the phone's camera card. Its IDs are kept in the optional message
+                      # helper: {camera: [event marker, message id per selected chat]}. The marker
+                      # is written before sending, so a stage that arrives during the upload
+                      # finds no IDs and is skipped instead of duplicating the alert.
                       - variables:
                           tg_caption: >-
                             {% set title = notification_title | trim %}
@@ -1147,16 +1166,83 @@ action:
                             {% set limit = [100, 1000 - title | length - tg_text_links | length] | max %}
                             {% if message | length > limit %}{% set message = (message[:limit - 1] | regex_replace('&[a-z]*$', '')) ~ '…' %}{% endif %}
                             {{ ([title, message] + ([tg_text_links] if tg_text_links else [])) | join('\n') }}
-                      # A Telegram failure (e.g. a thumbnail that is not ready yet) must not abort the run.
-                      - service: telegram_bot.send_photo
-                        continue_on_error: true
-                        data:
-                          entity_id: "{{ telegram_list }}"
-                          url: "{{ tg_photo_url }}?t={{ as_timestamp(now()) | int }}"
-                          caption: "{{ tg_caption }}"
-                          parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
-                          disable_notification: "{{ input_telegram_silent or quiet_update }}"
-                          inline_keyboard: "{{ tg_keyboard }}"
+                          tg_store_enabled: "{{ input_telegram_message_helper | default('', true) | length > 0 }}"
+                          tg_marker: "{{ (id | string).split('-')[-1] }}"
+                          tg_summary: "{{ (tg_stage | default('alert')) == 'summary' }}"
+                          tg_new: >-
+                            {{ not tg_summary and
+                               ((activity_enabled and activity_first) or
+                                (not activity_enabled and (event_type == 'new' or not before_checks.allowed))) }}
+                          tg_store_raw: "{{ (states(input_telegram_message_helper) | from_json({})) if tg_store_enabled else {} }}"
+                          tg_entry: "{{ tg_store_raw.get(camera_key, []) if tg_store_raw is mapping else [] }}"
+                          tg_edit_ids: >-
+                            {% set e = tg_entry if tg_entry is sequence and tg_entry is not string else [] %}
+                            {{ e[1:] if e | length > 1 and (activity_enabled or e[0] == tg_marker) else [] }}
+                          tg_action: >-
+                            {% if tg_new %}send{% elif tg_edit_ids | map('int', 0) | select('gt', 0) | list | length > 0 %}edit{% elif tg_summary %}send{% else %}skip{% endif %}
+                      - if: "{{ tg_action == 'send' }}"
+                        then:
+                          - if: "{{ tg_new and tg_store_enabled }}"
+                            then:
+                              - variables:
+                                  tg_store_value: "{{ [tg_marker] }}"
+                              - &tg_store_write
+                                service: input_text.set_value
+                                continue_on_error: true
+                                target:
+                                  entity_id: "{{ input_telegram_message_helper }}"
+                                data:
+                                  # Render the latest value here so concurrent cameras keep their entries.
+                                  value: >-
+                                    {% set raw = states(input_telegram_message_helper) | from_json({}) %}
+                                    {% set current = raw if raw is mapping else {} %}
+                                    {% set mine = {camera_key: tg_store_value} %}
+                                    {% set merged = dict(current, **mine) | to_json %}
+                                    {{ merged if merged | length <= state_attr(input_telegram_message_helper, 'max') | int(100) else mine | to_json }}
+                          # A Telegram failure (e.g. a thumbnail that is not ready yet) must not abort the run.
+                          - service: telegram_bot.send_photo
+                            continue_on_error: true
+                            data:
+                              entity_id: "{{ telegram_list }}"
+                              url: "{{ tg_photo_url }}?t={{ as_timestamp(now()) | int }}"
+                              caption: "{{ tg_caption }}"
+                              parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
+                              disable_notification: "{{ input_telegram_silent or quiet_update }}"
+                              inline_keyboard: "{{ tg_keyboard }}"
+                            response_variable: tg_sent
+                          - if: "{{ tg_new and tg_store_enabled }}"
+                            then:
+                              - variables:
+                                  tg_store_value: >-
+                                    {% set chats = tg_sent.get('chats', []) if tg_sent is defined and tg_sent is mapping else [] %}
+                                    {% set ns = namespace(ids=[]) %}
+                                    {% for ent in telegram_list %}
+                                      {% set found = chats | selectattr('entity_id', 'eq', ent) | map(attribute='message_id') | list %}
+                                      {% set ns.ids = ns.ids + [found[0] | int(0) if found else 0] %}
+                                    {% endfor %}
+                                    {{ [tg_marker] + ns.ids }}
+                              - *tg_store_write
+                      - if: "{{ tg_action == 'edit' }}"
+                        then:
+                          - repeat:
+                              for_each: >-
+                                {% set ns = namespace(items=[]) %}
+                                {% for i in range([telegram_list | length, tg_edit_ids | length] | min) %}
+                                  {% if tg_edit_ids[i] | int(0) > 0 %}{% set ns.items = ns.items + [dict(entity=telegram_list[i], message_id=tg_edit_ids[i] | int)] %}{% endif %}
+                                {% endfor %}
+                                {{ ns.items }}
+                              sequence:
+                                # Fails harmlessly when the message was deleted or is unchanged.
+                                - service: telegram_bot.edit_message_media
+                                  continue_on_error: true
+                                  data:
+                                    entity_id: "{{ repeat.item.entity }}"
+                                    message_id: "{{ repeat.item.message_id }}"
+                                    media_type: photo
+                                    url: "{{ tg_photo_url }}?t={{ as_timestamp(now()) | int }}"
+                                    caption: "{{ tg_caption }}"
+                                    parse_mode: "{{ 'html' if tg_html else 'plain_text' }}"
+                                    inline_keyboard: "{{ tg_keyboard }}"
                   - if: "{{ input_cooldown_datetime | length > 0 }}"
                     then:
                       - variables:
@@ -1333,6 +1419,7 @@ action:
       notification_title: "{{ summary_title }}"
       notification_message: "{{ response.get('response_text', base_message) }}"
       quiet_update: true
+      tg_stage: summary
   - repeat: *send_notification
   - *send_telegram
   - if: "{{ input_cooldown_datetime | length > 0 }}"
