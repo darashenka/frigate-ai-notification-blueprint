@@ -25,6 +25,7 @@
   - **Silence** mute per-camera for X minutes, or globally if you don't set a table
 - **Per-camera silence** (optional, recommended): provide an `input_text` helper to store a tiny JSON map of `{camera_slug: muted_until_epoch}`.
 - **Thoughtful update loop**: sends updates on meaningful changes (new snapshot, sub-label change, clip becomes ready) - not for every tiny motion.
+- **Additional conditions** (optional): gate new events with any Home Assistant condition, e.g. only notify when nobody is home.
 - **Zone filtering** with wildcards:
   - Include / Exclude lists
   - Match by **entered**, **current**, or **either**
@@ -63,15 +64,16 @@
 1. **Import** the blueprint and **create an automation** from it.  
 2. **Pick your cameras** and **notification devices**.  
    (Optional) Pick **Telegram Chats** - see [Telegram](#-telegram). You can leave **Mobile Devices** empty to send only to Telegram.  
-3. (Optional) Add **Camera name override map** if your HA camera entity ids do not match Frigate camera names.  
-4. (Optional) Turn on **Require zones on initial send** if you want to avoid early notifications before zones populate.  
-5. (Optional) Turn on **iOS Notification** if you send to iPhones/iPads - this enables the HLS stream path.  
-6. (Optional) Add **zones** to include/exclude and set match type/logic.  
-7. (Optional) Enable **LLMVision** by selecting a provider/model.
-8. (Optional) Add **AI Description Log Helper**: select an `input_text` to persist LLM-generated descriptions for a scrollable log page on any dashboard.
-9. (Optional) Add **Global cooldown** helper: choose an `input_datetime` so back-to-back alerts are throttled.
-10. (Recommended) Add **Per-camera silence table** helper: select an `input_text`. The blueprint initializes it automatically.
-11. **Save** and test.
+3. (Optional) Add **Additional Conditions** - see [Additional Conditions](#-additional-conditions).  
+4. (Optional) Add **Camera name override map** if your HA camera entity ids do not match Frigate camera names.  
+5. (Optional) Turn on **Require zones on initial send** if you want to avoid early notifications before zones populate.  
+6. (Optional) Turn on **iOS Notification** if you send to iPhones/iPads - this enables the HLS stream path.  
+7. (Optional) Add **zones** to include/exclude and set match type/logic.  
+8. (Optional) Enable **LLMVision** by selecting a provider/model.
+9. (Optional) Add **AI Description Log Helper**: select an `input_text` to persist LLM-generated descriptions for a scrollable log page on any dashboard.
+10. (Optional) Add **Global cooldown** helper: choose an `input_datetime` so back-to-back alerts are throttled.
+11. (Recommended) Add **Per-camera silence table** helper: select an `input_text`. The blueprint initializes it automatically.
+12. **Save** and test.
 
 ---
 
@@ -208,6 +210,30 @@ before anything is sent, so Telegram only ever sees alerts that passed the same 
 
 - **Zone Logic**: when include zones are set, require `any` or `all` of the listed zones to match.  
   - Example: `include=driveway, porch` + `logic=all` → object must be in **both** zones.
+
+---
+
+## 🧩 Additional Conditions
+
+**Additional Conditions** takes any Home Assistant conditions (state, numeric state, time, template, ...).
+All of them must pass before a new Frigate event is processed; leave the field empty to always notify.
+They are checked once, when the event starts - the update loop of an event that already passed keeps
+running even if a condition changes afterwards.
+
+Notification actions (the Companion app's **Silence**) and Telegram button presses are handled
+regardless of these conditions, so a muted or ignored camera can always be silenced.
+
+**Example - people only, and only when nobody is home:** create a second automation from this blueprint
+with **Labels** = `person` and this condition (a `group` of `person` entities is `not_home` only when
+every member is away):
+
+```yaml
+- condition: state
+  entity_id: group.family
+  state: not_home
+```
+
+Give each automation its own **Global cooldown** helper (or none), otherwise they throttle each other.
 
 ---
 

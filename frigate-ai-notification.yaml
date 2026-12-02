@@ -2,7 +2,7 @@ blueprint:
   name: Frigate AI Notification
   author: sam2kb
   description: >
-    [0.4.0] A clean, low-noise blueprint for smart multi-camera alerts powered by Frigate and (optionally) LLMVision.
+    [0.4.1] A clean, low-noise blueprint for smart multi-camera alerts powered by Frigate and (optionally) LLMVision.
     It focuses on fast, relevant notifications with the right links and the right amount of detail - no spam.
   source_url: https://github.com/sam2kb/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
   domain: automation
@@ -83,6 +83,17 @@ blueprint:
         entity:
           domain: [input_datetime]
           multiple: false
+
+    extra_conditions:
+      name: Additional Conditions
+      description: >
+        Optional. Extra conditions that must all pass before a new Frigate event is processed,
+        e.g. only notify when nobody is home (state of a person or group is `not_home`), or only
+        when an alarm helper is armed. Leave empty to always notify. Notification actions and
+        Telegram button presses are handled regardless of these conditions.
+      default: []
+      selector:
+        condition: {}
 
     notify_device:
       name: Mobile Devices
@@ -397,7 +408,15 @@ trigger:
     event_type: telegram_callback
     id: telegram-action
 
-condition: []
+condition:
+  # Button presses (Companion app actions, Telegram callbacks) are always handled;
+  # the user's extra conditions only gate new Frigate events.
+  - condition: or
+    conditions:
+      - condition: trigger
+        id: [mobile-action, telegram-action]
+      - condition: and
+        conditions: !input extra_conditions
 
 action:
   - variables:
@@ -1020,6 +1039,7 @@ action:
                 value_template: "{{ telegram_enabled }}"
             then:
               - action: telegram_bot.send_photo
+                continue_on_error: true
                 data:
                   entity_id: "{{ telegram_list }}"
                   url: "{{ tg_photo_url }}?t={{ now_ts }}"
@@ -1343,6 +1363,7 @@ action:
                       value_template: "{{ telegram_enabled }}"
                   then:
                     - action: telegram_bot.send_photo
+                      continue_on_error: true
                       data:
                         entity_id: "{{ telegram_list }}"
                         url: "{{ tg_photo_url }}?t={{ thumb_ts_update }}"
@@ -1492,6 +1513,7 @@ action:
                 value_template: "{{ telegram_enabled }}"
             then:
               - action: telegram_bot.send_photo
+                continue_on_error: true
                 data:
                   entity_id: "{{ telegram_list }}"
                   url: "{{ tg_photo_url }}?t={{ now_ts }}"
@@ -1669,6 +1691,7 @@ action:
                 value_template: "{{ telegram_enabled }}"
             then:
               - action: telegram_bot.send_photo
+                continue_on_error: true
                 data:
                   entity_id: "{{ telegram_list }}"
                   url: "{{ tg_photo_url }}?t={{ now_ts }}"

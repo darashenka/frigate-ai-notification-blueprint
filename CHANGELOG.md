@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented here.
 
+## [0.4.1] - 2026-12-02
+- Add an optional `Additional Conditions` input (condition selector, default empty). All conditions must pass before a new Frigate event is processed, e.g. only notify when nobody is home. Companion-app notification actions and Telegram callbacks bypass it, so the Silence buttons keep working. Existing automations are unchanged.
+- Set `continue_on_error: true` on every `telegram_bot.send_photo` step. A Telegram failure (for example a 404 for a Frigate thumbnail that is not ready yet) no longer aborts the run, so the update loop, the cooldown helper and the LLMVision summary still run.
+
 ## [0.4.0] - 2026-08-25
 - Add Telegram support via a new `Telegram Chats` input. Select the per-chat notify entities created by the Telegram bot integration (`notify.telegram_bot_<bot_id>_<chat_id>`) and each alert is sent with `telegram_bot.send_photo`: the Frigate snapshot, title and message as the caption, and inline `View Clip` / `Open Frigate` buttons. Applies to initial, update, final, and LLM summary notifications. Requires Home Assistant 2025.11+ (when Telegram notify entities were added).
 - Add `Telegram Options` section: `Caption Format` (`plain_text` or `html`) and `Send Silently` (`disable_notification`).
