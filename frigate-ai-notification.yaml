@@ -5,7 +5,7 @@ blueprint:
     [1.2.1-tg1] Multi-camera notifications to the Companion app and/or Telegram, with optional Frigate AI
     descriptions or LLMVision summaries. Filter by detection quality, zones, recognized faces and your own
     conditions, with optional silence and cooldown controls.
-  source_url: https://github.com/sam2kb/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
+  source_url: https://github.com/darashenka/frigate-ai-notification-blueprint/blob/main/frigate-ai-notification.yaml
   domain: automation
   homeassistant:
     min_version: 2026.3.0

@@ -4,7 +4,7 @@
 
 **Frigate AI Notification** sends multi-camera alerts from **Frigate** to the Companion app and/or **Telegram**, with optional descriptions from **Frigate GenAI** or **LLMVision**. Detection, zone and face filters and your own conditions control which events produce notifications.
 
-> This branch is the Telegram fork (`1.2.1-tg1`): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
+> This is the Telegram fork (`1.2.1-tg1`) of [sam2kb/frigate-ai-notification-blueprint](https://github.com/sam2kb/frigate-ai-notification-blueprint): upstream 1.2.1 plus Telegram chats, Telegram Silence buttons and Additional Conditions. See [Upgrading from the 0.4.x Telegram fork](#upgrading-from-the-04x-telegram-fork).
 
 ---
 
@@ -12,7 +12,7 @@
 
 Version `1.2.1` is available on `main` and requires Home Assistant 2026.3+. It fixes overlapping AI waits, native descriptions arriving during notification delivery, and concurrent camera mutes. Existing inputs and helpers need no changes. See the [compatibility notes and known limits](docs/frigate-0.18-compatibility.md) for verification and installation checks.
 
-[![Open your Home Assistant instance and import the blueprint.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fsam2kb%2Ffrigate-ai-notification-blueprint%2Fblob%2Fmain%2Ffrigate-ai-notification.yaml)
+[![Open your Home Assistant instance and import the blueprint.](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2Fdarashenka%2Ffrigate-ai-notification-blueprint%2Fblob%2Fmain%2Ffrigate-ai-notification.yaml)
 
 ---
 
